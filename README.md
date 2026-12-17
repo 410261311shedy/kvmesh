@@ -21,7 +21,7 @@ KVMesh shares one keyboard and mouse across macOS and Windows computers. It can 
 - **The extended display has no packet-loss recovery (FEC).** Over the internet, a lost packet can leave torn blocks on screen until the next keyframe.
 - **There is no Linux build.** The Android client (`android/`) is early work. It receives mouse and keyboard input through an Accessibility service, and tapping and typing on it are only lightly tested.
 - **Releases are unsigned.** The newest published binaries are v0.2.0. v0.3.0 (extended display) builds in GitHub Actions but has not been released. macOS shows a warning on first launch.
-- **Not on `main` yet:** interface languages other than Traditional Chinese, and custom shortcut keys. Both exist only locally and are untested. On `main` the interface is in Traditional Chinese.
+- **Custom shortcut keys are untested.** You can record your own shortcuts in Settings, but recording has not been tested on real machines yet.
 
 The full list is in [ROADMAP.md](ROADMAP.md).
 
@@ -50,6 +50,8 @@ Also included:
 - **System tray:** KVMesh keeps running in the background.
 - **Modifier-key mapping:** by default Cmd→Alt, Control→Ctrl, Option→Win. One click switches to Cmd→Ctrl.
 - **One-click log copy.**
+- **Five interface languages:** Traditional Chinese, English, Japanese, Korean and Spanish. KVMesh follows the system language, and you can change it in Settings.
+- **Custom shortcuts:** the three shortcuts below are defaults, and each can be re-recorded or turned off in Settings.
 - **Single instance:** starting KVMesh again closes any copy already running.
 
 ### Built with
@@ -188,7 +190,7 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
 - **延伸螢幕沒有掉包補救（FEC）。** 走網際網路時一旦掉包，畫面會出現破碎方塊，直到下一張關鍵畫格。
 - **沒有 Linux 版。** Android 用戶端（`android/`）還很初步：它靠「無障礙服務」接收鍵鼠，點擊和打字只做過少量測試。
 - **發布檔沒有簽章。** 目前最新發布的執行檔是 v0.2.0。v0.3.0（延伸螢幕）在 GitHub Actions 能編譯，但還沒發布。macOS 第一次開啟時會跳出警告。
-- **還沒合併到 `main` 的：** 繁中以外的介面語言、自訂快捷鍵。兩者都只在本機、尚未測試。`main` 上的介面是繁體中文。
+- **自訂快捷鍵尚未測試。** 可以在設定裡錄製自己的快捷鍵，但還沒在真機上測過。
 
 完整清單在 [ROADMAP.md](ROADMAP.md)。
 
@@ -217,6 +219,8 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
 - **系統托盤：** 關掉視窗後在背景繼續執行。
 - **修飾鍵對應：** 預設 Cmd→Alt、Control→Ctrl、Option→Win，一鍵可切成 Cmd→Ctrl。
 - **紀錄一鍵複製。**
+- **五種介面語言：** 繁中、英、日、韓、西。預設跟隨系統語言，也可以在設定裡切換。
+- **自訂快捷鍵：** 下面三組是預設值，每組都可以在設定裡重新錄製或關閉。
 - **只開一個：** 再開一次會自動關掉舊的。
 
 ### 用什麼做的

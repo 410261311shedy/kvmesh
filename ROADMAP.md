@@ -24,13 +24,13 @@ Status as of 2026-12-17. 繁體中文在下方。
 7. **Signed releases, built by GitHub Actions.** Actions builds macOS and Windows on every push but only uploads artifacts. Releases are made by hand and are unsigned (macOS ad-hoc signature), and every new Mac build needs Accessibility granted again.
 8. **Measurements still missing:** end-to-end input latency, game-mode overlay readings, and all numbers on a LAN (see README → Performance).
 
-## In progress (local, not on `main`)
+## In progress (on `main`, partly untested)
 
 - Interface in five languages (Traditional Chinese, English, Japanese, Korean, Spanish), following the system language.
 - Custom shortcut keys for "bring cursor back", "take control" and "game mode".
 - Grid tiles: wrap long names and mark the controller.
 
-These build on both platforms and the languages were checked in screenshots. Recording a custom shortcut has **not been tested**.
+These build on both platforms, and the languages were checked in screenshots. Recording a custom shortcut has **not been tested**.
 
 ## Done (on `main`, v0.3.0)
 
@@ -73,7 +73,7 @@ These build on both platforms and the languages were checked in screenshots. Rec
 7. **由 GitHub Actions 產生、有簽章的發布檔。** Actions 每次推送都會編譯 macOS 與 Windows，但只上傳成品。發布是手動做的而且沒有簽章，Mac 每換一版就要重新允許輔助使用。
 8. **還缺的量測：** 輸入端到端延遲、遊戲模式浮層的讀數，以及區網下的所有數字。
 
-### 進行中（在本機，還沒進 `main`）
+### 進行中（已在 `main`，部分尚未測試）
 
 - 五種介面語言（繁中、英、日、韓、西），跟隨系統語言。
 - 「拉回游標」「搶主控」「遊戲模式」的自訂快捷鍵。
