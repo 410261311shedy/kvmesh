@@ -13,7 +13,7 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>CFBundleName</key><string>KVMesh</string>
 <key>CFBundleIdentifier</key><string>local.kvmesh</string>
 <key>CFBundleExecutable</key><string>KVMesh</string>
-<key>CFBundleVersion</key><string>0.1.0</string>
+<key>CFBundleVersion</key><string>0.2.0</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>LSMinimumSystemVersion</key><string>11.0</string>

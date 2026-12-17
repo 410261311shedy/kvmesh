@@ -1,15 +1,16 @@
 // 主控端：擷取本機鍵鼠，依佈局在螢幕邊緣切換到其他電腦
 use crate::core::*;
+use crate::fast;
 use crate::files;
 use crate::plat::{self, Ev};
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct Client { tx: Sender<Msg>, os: String, w: i32, h: i32, ip: IpAddr }
+struct Client { tx: Sender<Msg>, os: String, w: i32, h: i32, ip: IpAddr, token: u64, stream: TcpStream, last_pong: Instant }
 
 struct Engine {
     shared: Shared,
@@ -22,34 +23,132 @@ struct Engine {
     vy: f64,
     held: HashSet<u16>,
     last_switch: Instant,
+    udp: UdpSocket,
+    seq: u32,
+    /// 這台目前是不是主控（不是的話只看搶主控快捷鍵，其他事件放行）
+    enabled: bool,
 }
 
 type E = Arc<Mutex<Engine>>;
+static ENGINE: std::sync::OnceLock<E> = std::sync::OnceLock::new();
 
-pub fn start(shared: Shared) -> Result<(), String> {
+fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 }
+
+/// 佈局改了：送給所有被控端
+pub fn broadcast_layout(except: Option<&str>) {
+    let Some(e) = ENGINE.get() else { return };
+    let e = e.lock().unwrap();
+    if !e.enabled { return; }
+    let layout = e.shared.lock().cfg.layout.clone();
+    for (n, c) in &e.clients {
+        if Some(n.as_str()) != except { let _ = c.tx.send(Msg::Layout { layout: layout.clone() }); }
+    }
+}
+
+/// 主控端介面上的遊戲模式開關：只在游標位於其他電腦時有效
+pub fn set_game_from_ui(on: bool) {
+    if let Some(e) = ENGINE.get() {
+        let mut e = e.lock().unwrap();
+        if e.active.is_some() || !on { e.set_game(on); }
+    }
+}
+
+/// 成為主控（按鈕或 Ctrl+Alt+M）
+pub fn become_master() { if let Some(e) = ENGINE.get() { e.lock().unwrap().become_master(); } }
+
+/// 啟動後若上次是主控、且 3 秒內沒看到別的主控，就自動接回
+pub fn resume_master_if_preferred(shared: Shared) {
+    if !shared.lock().cfg.prefer_master { return; }
+    spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let other = shared.lock().peers.values().any(|p| p.role == "server" && p.last_seen.map_or(false, |t| t.elapsed() < Duration::from_secs(5)));
+        if !other { become_master(); }
+    });
+}
+
+/// 收到其他電腦的公告
+pub fn on_peer(name: String, role: String, ip: IpAddr, epoch: u64) {
+    let Some(eng) = ENGINE.get() else { return };
+    let mut e = eng.lock().unwrap();
+    if role == "server" {
+        let mut st = e.shared.lock();
+        st.max_epoch = st.max_epoch.max(epoch);
+    }
+    if !e.enabled { return; }
+    if role == "server" {
+        // 有更新的主控出現：讓位
+        let mine = e.shared.lock().epoch;
+        if epoch > mine || (epoch == mine && name > e.me) {
+            e.shared.log(format!("{name} 搶走了主控，這台改為被控端"));
+            e.shared.lock().cfg.prefer_master = false;
+            e.demote();
+        }
+        return;
+    }
+    if role != "client" || e.clients.contains_key(&name) || !e.connecting.insert(name.clone()) { return; }
+    drop(e);
+    let e4 = eng.clone();
+    spawn(move || connect(e4, name, ip));
+}
+
+/// 每台都會啟動：安裝鍵鼠監聽，但在成為主控前都不攔截
+pub fn init(shared: Shared) -> Result<(), String> {
     let me = shared.lock().cfg.name.clone();
+    let udp = UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| format!("UDP 失敗：{e}"))?;
+    crate::plat::no_inherit(&udp);
     let eng: E = Arc::new(Mutex::new(Engine {
         shared: shared.clone(), me, size: plat::screen_size(), clients: HashMap::new(), connecting: HashSet::new(),
         active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), last_switch: Instant::now(),
+        udp: udp.try_clone().unwrap(), seq: 0, enabled: false,
     }));
+    let _ = ENGINE.set(eng.clone());
     let e2 = eng.clone();
     plat::start_capture(Box::new(move |ev| e2.lock().map(|mut e| e.on_event(ev)).unwrap_or(false)))?;
 
-    let e3 = eng.clone();
-    start_discovery(shared.clone(), Arc::new(move |name, role, ip| {
-        if role != "client" { return; }
-        let mut e = e3.lock().unwrap();
-        if e.clients.contains_key(&name) || !e.connecting.insert(name.clone()) { return; }
+    // UDP：收 Pong 算延遲
+    let e5 = eng.clone();
+    spawn(move || {
+        let mut buf = [0u8; 64];
+        loop {
+            let Ok((n, _)) = udp.recv_from(&mut buf) else { continue };
+            let Some((token, _, Msg::UPong { ts: t })) = fast::decode(&buf[..n]) else { continue };
+            let rtt = (fast::now_us().saturating_sub(t)) as f64 / 1000.0;
+            let mut e = e5.lock().unwrap();
+            let sh = e.shared.clone();
+            if let Some((name, c)) = e.clients.iter_mut().find(|(_, c)| c.token == token) {
+                c.last_pong = Instant::now();
+                if let Some(p) = sh.lock().peers.get_mut(name) { p.rtt_ms = Some(rtt); }
+                if sh.lock().game { let _ = c.tx.send(Msg::Stats { rtt }); }
+            }
+        }
+    });
+    // 每秒量一次延遲
+    let e6 = eng.clone();
+    spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let mut e = e6.lock().unwrap();
+        let names: Vec<String> = e.clients.keys().cloned().collect();
+        for n in names { e.fast(&n, Msg::UPing { ts: fast::now_us() }); }
+        // 安全：正在控制的那台超過 3 秒沒回應，就斷開並回到本機，避免本機輸入一直被吞掉
+        if let Some(a) = e.active.clone() {
+            let dead = e.clients.get(&a).map_or(true, |c| c.token != 0 && c.last_pong.elapsed() > Duration::from_secs(3));
+            if dead {
+                if let Some(c) = e.clients.remove(&a) { let _ = c.stream.shutdown(std::net::Shutdown::Both); }
+                let (w, h) = e.size;
+                e.go_local(w / 2, h / 2);
+                e.shared.log(format!("{a} 沒有回應，已回到本機"));
+            }
+        }
         drop(e);
-        let e4 = e3.clone();
-        spawn(move || connect(e4, name, ip));
-    }));
+        e6.lock().unwrap().shared.repaint();
+    });
+
     Ok(())
 }
 
 fn connect(eng: E, name: String, ip: IpAddr) {
     let shared = eng.lock().unwrap().shared.clone();
-    let res = (|| -> std::io::Result<(TcpStream, BufReader<TcpStream>, String, String, i32, i32)> {
+    let res = (|| -> std::io::Result<(TcpStream, BufReader<TcpStream>, String, String, i32, i32, u64)> {
         let mut s = TcpStream::connect_timeout(&SocketAddr::new(ip, CTRL_PORT), Duration::from_secs(3))?;
         s.set_nodelay(true)?;
         let mut r = BufReader::new(s.try_clone()?);
@@ -63,10 +162,12 @@ fn connect(eng: E, name: String, ip: IpAddr) {
             Msg::Ok => {}
             _ => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "配對碼不符")),
         }
+        let token = match read_msg(&mut r)? { Msg::Session { token } => token, _ => 0 };
         s.set_read_timeout(None)?;
-        Ok((s, r, name, os, w, h))
+        Ok((s, r, name, os, w, h, token))
     })();
-    let (s, mut r, name2, os, w, h) = match res {
+    let (s, mut r, name2, os, w, h, token) = match res {
+        Ok(_) if !eng.lock().unwrap().enabled => { eng.lock().unwrap().connecting.remove(&name); return; }
         Ok(v) => v,
         Err(e) => {
             shared.log(format!("連線 {name} ({ip}) 失敗：{e}"));
@@ -78,19 +179,20 @@ fn connect(eng: E, name: String, ip: IpAddr) {
     {
         let mut e = eng.lock().unwrap();
         e.connecting.remove(&name);
-        e.clients.insert(name2.clone(), Client { tx, os: os.clone(), w, h, ip });
+        let layout = e.shared.lock().cfg.layout.clone();
+        let _ = tx.send(Msg::Layout { layout });
+        e.clients.insert(name2.clone(), Client { tx, os: os.clone(), w, h, ip, token, stream: s.try_clone().unwrap(), last_pong: Instant::now() });
     }
     {
         let mut st = shared.lock();
+        st.links.insert(name2.clone(), ip);
         let p = st.peers.entry(name2.clone()).or_default();
         p.connected = true;
         p.size = (w, h);
     }
-    shared.log(format!("已連線 {name2}（{os} {w}×{h}，{ip}）"));
+    shared.log(format!("已連線 {name2}（{os} {w}×{h}，{ip}{}）", if token != 0 { "，UDP 快速通道" } else { "" }));
 
-    // 寫入執行緒
-    let sh = shared.clone();
-    let n2 = name2.clone();
+    // 寫入執行緒（控制訊息走 TCP）
     let mut ws = s.try_clone().unwrap();
     spawn(move || loop {
         let m = match rx.recv_timeout(Duration::from_secs(3)) {
@@ -99,29 +201,61 @@ fn connect(eng: E, name: String, ip: IpAddr) {
             Err(_) => break,
         };
         if send_msg(&mut ws, &m).is_err() { break; }
-        let _ = &sh;
-        let _ = &n2;
     });
     // 讀取（剪貼簿回傳）
     loop {
         match read_msg(&mut r) {
             Ok(Msg::Clip { text }) => eng.lock().unwrap().route_clip(&name2, text),
+            Ok(Msg::Layout { layout }) => {
+                // 被控端改了佈局：套用並轉給其他被控端
+                {
+                    let mut st = shared.lock();
+                    if st.cfg.layout != layout {
+                        st.cfg.layout = layout;
+                        st.layout_rev += 1;
+                        save_config(&st.cfg);
+                    }
+                }
+                broadcast_layout(Some(&name2));
+                shared.repaint();
+            }
+            Ok(Msg::GameMode { on }) => {
+                let mut e = eng.lock().unwrap();
+                if !on || e.active.as_deref() == Some(name2.as_str()) { e.set_game(on); }
+            }
             Ok(_) => {}
             Err(_) => break,
         }
     }
     let _ = s.shutdown(std::net::Shutdown::Both);
     let mut e = eng.lock().unwrap();
-    e.clients.remove(&name2);
+    if e.clients.get(&name2).map_or(false, |c| c.token == token) { e.clients.remove(&name2); }
     if e.active.as_deref() == Some(name2.as_str()) {
         let (w, h) = e.size;
         e.go_local(w / 2, h / 2);
     }
-    if let Some(p) = shared.lock().peers.get_mut(&name2) { p.connected = false; }
+    {
+        let mut st = shared.lock();
+        if st.links.get(&name2) == Some(&ip) { st.links.remove(&name2); }
+        if let Some(p) = st.peers.get_mut(&name2) { p.connected = false; p.rtt_ms = None; }
+    }
     shared.log(format!("{name2} 已中斷"));
 }
 
 impl Engine {
+    /// 鍵鼠事件：有 UDP 通道就直接從呼叫端送出（不經過任何佇列），否則走 TCP
+    fn fast(&mut self, name: &str, m: Msg) {
+        let Some(c) = self.clients.get(name) else { return };
+        if c.token == 0 { let _ = c.tx.send(m); return; }
+        self.seq = self.seq.wrapping_add(1);
+        if let Some(pkt) = fast::encode(&m, c.token, self.seq) {
+            let to = SocketAddr::new(c.ip, CTRL_PORT);
+            for _ in 0..fast::copies(&m) { let _ = self.udp.send_to(&pkt, to); }
+        } else {
+            let _ = c.tx.send(m);
+        }
+    }
+
     fn route_clip(&mut self, from: &str, text: String) {
         match self.active.clone() {
             None => files::set_text(&text),
@@ -143,8 +277,48 @@ impl Engine {
             .map(|(n, _)| n.clone())
     }
 
+    fn game(&self) -> bool { self.shared.lock().game }
+
+    fn become_master(&mut self) {
+        if self.enabled { return; }
+        self.enabled = true;
+        self.shared.lock().cfg.prefer_master = true;
+        {
+            let mut st = self.shared.lock();
+            st.is_master = true;
+            st.epoch = now_ms().max(st.max_epoch + 1);
+            st.max_epoch = st.epoch;
+            st.active = None;
+        }
+        ANNOUNCE_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.shared.log("這台成為主控");
+    }
+
+    fn demote(&mut self) {
+        if !self.enabled { return; }
+        if let Some(a) = self.active.clone() {
+            if let Some(c) = self.clients.get(&a) { let _ = c.tx.send(Msg::Leave { to_ip: None }); }
+            let (w, h) = self.size;
+            self.go_local(w / 2, h / 2);
+        }
+        self.enabled = false;
+        for (_, c) in self.clients.drain() { let _ = c.stream.shutdown(std::net::Shutdown::Both); }
+        self.connecting.clear();
+        {
+            let mut st = self.shared.lock();
+            st.is_master = false;
+            st.game = false;
+            st.active = None;
+            st.links.clear();
+            for p in st.peers.values_mut() { p.connected = false; p.rtt_ms = None; }
+        }
+        ANNOUNCE_NOW.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.shared.repaint();
+    }
+
     fn go_local(&mut self, x: i32, y: i32) {
         self.active = None;
+        plat::set_game_accel(false);
         plat::set_remote(false);
         plat::warp(x, y);
         self.shared.lock().active = None;
@@ -161,6 +335,8 @@ impl Engine {
             _ => (frac * w as f64, (h - 2) as f64),
         };
         let to_ip = self.clients.get(&to).map(|c| c.ip);
+        self.shared.log(format!("切換 {} → {to}：進入點 ({:.0}, {:.0})，對方螢幕 {w}×{h}",
+            self.active.clone().unwrap_or_else(|| self.me.clone()), x, y));
         // 離開舊畫面：帶走剪貼簿與檔案
         match self.active.clone() {
             Some(old) => {
@@ -176,6 +352,10 @@ impl Engine {
                     let sh = self.shared.clone();
                     let dragging = plat::left_button_down();
                     spawn(move || {
+                        if dragging {
+                            // 先讀出拖曳中的檔案再取消本機拖曳
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
                         if let Some(t) = files::take_text_if_changed(&sh) { let _ = tx.send(Msg::Clip { text: t }); }
                         files::on_leave_with(sh, ip, dragging);
                     });
@@ -189,33 +369,69 @@ impl Engine {
             self.active = Some(to.clone());
             self.vx = x;
             self.vy = y;
-            let c = &self.clients[&to];
-            let _ = c.tx.send(Msg::Enter);
-            let _ = c.tx.send(Msg::Pos { x: x as i32, y: y as i32 });
-            self.shared.lock().active = Some(to);
+            let _ = self.clients[&to].tx.send(Msg::Enter);
+            self.fast(&to, Msg::Pos { x: x as i32, y: y as i32 });
+            let auto_game = self.shared.lock().cfg.game_peers.contains(&to);
+            self.shared.lock().active = Some(to.clone());
+            if auto_game {
+                self.set_game(true);
+                self.shared.log(format!("進入遊戲電腦 {to}：已自動鎖定，按 Ctrl+Alt(Option)+G 解鎖"));
+            }
             self.shared.repaint();
         }
     }
 
+    fn set_game(&mut self, on: bool) {
+        self.shared.lock().game = on;
+        // 通知遊戲電腦顯示/關閉效能浮層
+        if let Some(c) = self.active.as_ref().and_then(|a| self.clients.get(a)) { let _ = c.tx.send(Msg::GameMode { on }); }
+        if !on { for c in self.clients.values() { let _ = c.tx.send(Msg::GameMode { on: false }); } }
+        plat::set_game_accel(on && self.active.is_some());
+        self.shared.log(if on { "遊戲模式：開（鎖定目前畫面、送原始相對移動）" } else { "遊戲模式：關" });
+    }
+
     fn on_event(&mut self, ev: Ev) -> bool {
+        // 除錯：KVMESH_DEBUG=1 時記錄前幾個事件與之後每 300 個
+        if std::env::var_os("KVMESH_DEBUG").is_some() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 5 || n % 300 == 0 {
+                self.shared.log(format!("除錯 事件#{n} {ev:?} enabled={} active={:?} size={:?}", self.enabled, self.active, self.size));
+            }
+        }
         if let Ev::Key { vk, down } = ev {
             if down { self.held.insert(vk); } else { self.held.remove(&vk); }
-            // 緊急回到本機：Ctrl + Alt(Option) + Q
             let ctrl = self.held.contains(&0xA2) || self.held.contains(&0xA3);
             let alt = self.held.contains(&0xA4) || self.held.contains(&0xA5);
+            // 緊急回到本機：Ctrl + Alt(Option) + Q
             if down && vk == 0x51 && ctrl && alt && self.active.is_some() {
                 if let Some(c) = self.active.as_ref().and_then(|a| self.clients.get(a)) {
                     let _ = c.tx.send(Msg::Leave { to_ip: None });
                 }
+                if self.game() { self.set_game(false); }
                 let (w, h) = self.size;
                 self.go_local(w / 2, h / 2);
                 return true;
             }
+            // 搶主控：Ctrl + Alt(Option) + M
+            if down && vk == 0x4D && ctrl && alt {
+                if !self.enabled { self.become_master(); }
+                return true;
+            }
+            if !self.enabled { return false; }
+            // 切換遊戲模式：Ctrl + Alt(Option) + G
+            if down && vk == 0x47 && ctrl && alt {
+                let g = !self.game();
+                self.set_game(g);
+                return true;
+            }
         }
+        if !self.enabled { return false; }
+        let game = self.game();
         let Some(cur) = self.active.clone() else {
-            // 本機模式：偵測碰到螢幕邊緣
+            // 本機模式：偵測碰到螢幕邊緣（遊戲模式時鎖定不切換）
             if let Ev::Move { x, y, dx, dy } = ev {
-                if self.last_switch.elapsed() < Duration::from_millis(250) { return false; }
+                if game || self.last_switch.elapsed() < Duration::from_millis(250) { return false; }
                 let (w, h) = self.size;
                 let d = if x <= 0 && dx <= 0 { (-1, 0) } else if x >= w - 1 && dx >= 0 { (1, 0) }
                     else if y <= 0 && dy <= 0 { (0, -1) } else if y >= h - 1 && dy >= 0 { (0, 1) } else { return false };
@@ -223,41 +439,56 @@ impl Engine {
                     if n != self.me {
                         let frac = if d.0 != 0 { y as f64 / h as f64 } else { x as f64 / w as f64 };
                         self.switch(n, d, frac.clamp(0.0, 1.0));
+                        // 觸發切換的這個事件也要攔下，否則系統會把游標推回邊緣
+                        return true;
                     }
                 }
             }
             return false;
         };
-        let Some(c) = self.clients.get(&cur) else { return true };
+        let Some(c) = self.clients.get(&cur) else {
+            // 控制中的那台已經不在了：立刻回到本機，不要吞掉輸入
+            let (w, h) = self.size;
+            self.go_local(w / 2, h / 2);
+            return false;
+        };
+        let (cw, ch, cos) = (c.w as f64, c.h as f64, c.os.clone());
         match ev {
             Ev::Move { dx, dy, .. } => {
                 if dx == 0 && dy == 0 { return true; }
+                if game {
+                    plat::set_game_accel(true);
+                    self.fast(&cur, Msg::Rel { dx, dy });
+                    return true;
+                }
                 self.vx += dx as f64;
                 self.vy += dy as f64;
-                let (w, h) = (c.w as f64, c.h as f64);
-                let d = if self.vx < 0.0 { Some((-1, 0)) } else if self.vx >= w { Some((1, 0)) }
-                    else if self.vy < 0.0 { Some((0, -1)) } else if self.vy >= h { Some((0, 1)) } else { None };
+                let d = if self.vx < 0.0 { Some((-1, 0)) } else if self.vx >= cw { Some((1, 0)) }
+                    else if self.vy < 0.0 { Some((0, -1)) } else if self.vy >= ch { Some((0, 1)) } else { None };
                 if let Some(d) = d {
                     if let Some(n) = self.neighbor(&cur, d) {
-                        let frac = if d.0 != 0 { self.vy / h } else { self.vx / w };
+                        let frac = if d.0 != 0 { self.vy / ch } else { self.vx / cw };
                         self.switch(n, d, frac.clamp(0.0, 1.0));
                         return true;
                     }
-                    self.vx = self.vx.clamp(0.0, w - 1.0);
-                    self.vy = self.vy.clamp(0.0, h - 1.0);
+                    self.vx = self.vx.clamp(0.0, cw - 1.0);
+                    self.vy = self.vy.clamp(0.0, ch - 1.0);
                 }
-                let _ = c.tx.send(Msg::Pos { x: self.vx as i32, y: self.vy as i32 });
+                let (x, y) = (self.vx as i32, self.vy as i32);
+                self.fast(&cur, Msg::Pos { x, y });
             }
-            Ev::Btn { b, down } => { let _ = c.tx.send(Msg::Btn { b, down }); }
-            Ev::Wheel { dx, dy } => { let _ = c.tx.send(Msg::Wheel { dx, dy }); }
+            Ev::Btn { b, down } => self.fast(&cur, Msg::Btn { b, down }),
+            Ev::Wheel { dx, dy } => self.fast(&cur, Msg::Wheel { dx, dy }),
             Ev::Key { vk, down } => {
-                let st = self.shared.lock();
-                let vk = match (this_os(), c.os.as_str()) {
-                    ("mac", "win") => st.cfg.mac_to_win.apply(vk),
-                    ("win", "mac") => st.cfg.win_to_mac.apply(vk),
-                    _ => vk,
+                let vk = {
+                    let st = self.shared.lock();
+                    match (this_os(), cos.as_str()) {
+                        ("mac", "win") => st.cfg.mac_to_win.apply(vk),
+                        ("win", "mac") => st.cfg.win_to_mac.apply(vk),
+                        _ => vk,
+                    }
                 };
-                let _ = c.tx.send(Msg::Key { vk, down });
+                self.fast(&cur, Msg::Key { vk, down });
             }
         }
         true

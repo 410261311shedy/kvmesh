@@ -33,6 +33,9 @@ extern "C" {
     fn CGDisplayBounds(d: u32) -> CGRect;
     fn CGEventSourceButtonState(state: i32, b: u32) -> bool;
     fn AXIsProcessTrusted() -> bool;
+    fn CGSetLocalEventsSuppressionInterval(s: f64) -> i32;
+    fn _CGSDefaultConnection() -> i32;
+    fn CGSSetConnectionProperty(c: i32, t: i32, key: Ref, val: Ref) -> i32;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -41,7 +44,9 @@ extern "C" {
     fn CFRunLoopAddSource(rl: Ref, src: Ref, mode: Ref);
     fn CFRunLoopRun();
     fn CFRelease(r: Ref);
+    fn CFStringCreateWithCString(a: Ref, s: *const i8, enc: u32) -> Ref;
     static kCFRunLoopCommonModes: Ref;
+    static kCFBooleanTrue: Ref;
 }
 
 const F_DX: u32 = 4; const F_DY: u32 = 5; const F_KEYCODE: u32 = 9; const F_CLICK: u32 = 1;
@@ -76,6 +81,9 @@ fn mod_flag(vk: u16) -> u64 {
 type Cb = Box<dyn Fn(Ev) -> bool + Send + Sync>;
 static CB: OnceLock<Cb> = OnceLock::new();
 static TAP: Mutex<usize> = Mutex::new(0);
+/// 遠端模式時游標固定的位置；每次移動後都把游標拉回這裡（背景執行時也有效）
+static PARK: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+static ENTERED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 extern "C" fn tap_cb(_p: Ref, t: u32, e: Ref, _i: *mut c_void) -> Ref {
     unsafe {
@@ -85,11 +93,19 @@ extern "C" fn tap_cb(_p: Ref, t: u32, e: Ref, _i: *mut c_void) -> Ref {
             return e;
         }
         let Some(cb) = CB.get() else { return e };
+        // 自己（被控時）注入的事件不處理
+        if CGEventGetIntegerValueField(e, 41) == std::process::id() as i64 { return e; }
         let ev = match t {
             5 | 6 | 7 | 27 => {
                 let p = CGEventGetLocation(e);
-                Ev::Move { x: p.x as i32, y: p.y as i32,
-                    dx: CGEventGetIntegerValueField(e, F_DX) as i32, dy: CGEventGetIntegerValueField(e, F_DY) as i32 }
+                // 遠端模式：游標每次都被拉回中央，位移直接用「目前位置 − 中央」算。
+                // 系統的 delta 欄位會把拉回中央那一跳也算進去，造成一進去就被彈回來
+                // 用系統的原始位移；剛把游標拉回中央後的 40ms 內忽略（那一跳會被算進位移，造成彈回）
+                if PARK.lock().unwrap().is_some() && ENTERED.lock().unwrap().map_or(false, |t| t.elapsed().as_millis() < 40) {
+                    return std::ptr::null_mut();
+                }
+                let (dx, dy) = (CGEventGetIntegerValueField(e, F_DX) as i32, CGEventGetIntegerValueField(e, F_DY) as i32);
+                Ev::Move { x: p.x as i32, y: p.y as i32, dx, dy }
             }
             1 | 2 => Ev::Btn { b: 0, down: t == 1 },
             3 | 4 => Ev::Btn { b: 1, down: t == 3 },
@@ -107,16 +123,29 @@ extern "C" fn tap_cb(_p: Ref, t: u32, e: Ref, _i: *mut c_void) -> Ref {
             }
             _ => return e,
         };
-        if cb(ev) { std::ptr::null_mut() } else { e }
+        let is_move = matches!(ev, Ev::Move { .. });
+        if cb(ev) {
+            if is_move {
+                if let Some((x, y)) = *PARK.lock().unwrap() { CGWarpMouseCursorPosition(CGPoint { x, y }); }
+            }
+            std::ptr::null_mut()
+        } else { e }
     }
 }
 
-pub fn start_capture(cb: Cb) -> Result<(), String> {
-    if !unsafe { AXIsProcessTrusted() } {
+/// 檢查「輔助使用」權限；第一次沒有時打開系統設定頁
+pub fn capture_ready() -> Result<(), String> {
+    static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if unsafe { AXIsProcessTrusted() } { return Ok(()); }
+    if !OPENED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         let _ = std::process::Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
-        return Err("需要「輔助使用」權限：請在 系統設定 → 隱私權與安全性 → 輔助使用 勾選 KVMesh，然後重新開啟".into());
     }
+    Err("需要「輔助使用」權限：請在 系統設定 → 隱私權與安全性 → 輔助使用 勾選 KVMesh（勾選後會自動啟動，不用重開）。\n每次換新版本都要重新勾選一次".into())
+}
+
+pub fn start_capture(cb: Cb) -> Result<(), String> {
+    capture_ready()?;
     let _ = CB.set(cb);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || unsafe {
@@ -143,10 +172,24 @@ pub fn screen_size() -> (i32, i32) {
 
 /// 進入/離開遠端模式：凍結並隱藏本機游標
 pub fn set_remote(on: bool) {
+    let (w, h) = screen_size();
+    *PARK.lock().unwrap() = if on { Some((w as f64 / 2.0, h as f64 / 2.0)) } else { None };
+    if on { *ENTERED.lock().unwrap() = Some(std::time::Instant::now()); }
     unsafe {
-        CGAssociateMouseAndMouseCursorPosition(!on);
-        if on { CGDisplayHideCursor(0); } else { CGDisplayShowCursor(0); }
+        if on { CGWarpMouseCursorPosition(CGPoint { x: w as f64 / 2.0, y: h as f64 / 2.0 }); }
+        CGAssociateMouseAndMouseCursorPosition(true);
+        // 記住是否已隱藏，避免隱藏/顯示次數對不上導致游標消失
+        if on != HIDDEN.swap(on, std::sync::atomic::Ordering::SeqCst) {
+            if on { CGDisplayHideCursor(0); } else { CGDisplayShowCursor(0); }
+        }
     }
+}
+
+static HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 被控時確保游標看得到
+pub fn ensure_cursor_visible() {
+    unsafe { if HIDDEN.swap(false, std::sync::atomic::Ordering::SeqCst) { CGDisplayShowCursor(0); } CGDisplayShowCursor(0); }
 }
 
 pub fn warp(x: i32, y: i32) {
@@ -170,6 +213,18 @@ impl Injector {
         self.pos = CGPoint { x: x as f64, y: y as f64 };
         let (t, b) = if self.buttons[0] { (6, 0) } else if self.buttons[1] { (7, 1) } else if self.buttons[2] { (27, 2) } else { (5, 0) };
         unsafe { self.post(CGEventCreateMouseEvent(std::ptr::null_mut(), t, self.pos, b)); }
+    }
+    /// 相對移動（遊戲模式）：帶上 delta 欄位，遊戲讀得到
+    pub fn mouse_rel(&mut self, dx: i32, dy: i32) {
+        let (w, h) = screen_size();
+        self.pos = CGPoint { x: (self.pos.x + dx as f64).clamp(0.0, w as f64 - 1.0), y: (self.pos.y + dy as f64).clamp(0.0, h as f64 - 1.0) };
+        let (t, b) = if self.buttons[0] { (6, 0) } else if self.buttons[1] { (7, 1) } else if self.buttons[2] { (27, 2) } else { (5, 0) };
+        unsafe {
+            let e = CGEventCreateMouseEvent(std::ptr::null_mut(), t, self.pos, b);
+            CGEventSetIntegerValueField(e, F_DX, dx as i64);
+            CGEventSetIntegerValueField(e, F_DY, dy as i64);
+            self.post(e);
+        }
     }
     pub fn button(&mut self, b: u8, down: bool) {
         let b = b.min(2);
@@ -211,9 +266,10 @@ fn jxa(script: &str) -> String {
 
 /// 回傳 (變更序號, 檔案)。drag=true 讀「拖曳中」的剪貼板
 pub fn clip_files(drag: bool) -> (u64, Vec<PathBuf>) {
-    let name = if drag { "$.NSPasteboardNameDrag" } else { "$.NSPasteboardNameGeneral" };
+    // 注意：JXA 裡 $.NSPasteboardNameDrag 不是字串，要用實際名稱
+    let pb = if drag { "$.NSPasteboard.pasteboardWithName('Apple CF Drag')" } else { "$.NSPasteboard.generalPasteboard" };
     let out = jxa(&format!(
-        "ObjC.import('AppKit');var pb=$.NSPasteboard.pasteboardWithName({name});\
+        "ObjC.import('AppKit');var pb={pb};\
          var a=pb.readObjectsForClassesOptions($([$.NSURL]),$({{NSPasteboardURLReadingFileURLsOnlyKey:true}}));\
          var r=[String(pb.changeCount)];if(a)for(var i=0;i<a.count;i++)r.push(a.objectAtIndex(i).path.js);r.join('\\n')"));
     let mut lines = out.lines();
@@ -229,10 +285,82 @@ pub fn set_clip_files(paths: &[PathBuf]) -> u64 {
         .parse().unwrap_or(0)
 }
 
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {}
+extern "C" {
+    fn objc_getClass(n: *const i8) -> Ref;
+    fn sel_registerName(n: *const i8) -> Ref;
+    fn objc_msgSend();
+}
+
+/// 剪貼簿變更序號（直接呼叫 NSPasteboard，夠快可以每 250ms 輪詢）
 pub fn clip_seq() -> u64 {
-    jxa("ObjC.import('AppKit');String($.NSPasteboard.generalPasteboard.changeCount)").parse().unwrap_or(0)
+    unsafe {
+        let send_id: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_int: extern "C" fn(Ref, Ref) -> isize = std::mem::transmute(objc_msgSend as *const ());
+        let cls = objc_getClass(c"NSPasteboard".as_ptr());
+        let pb = send_id(cls, sel_registerName(c"generalPasteboard".as_ptr()));
+        if pb.is_null() { return 0; }
+        send_int(pb, sel_registerName(c"changeCount".as_ptr())) as u64
+    }
 }
 
 pub fn open_folder(p: &std::path::Path) { let _ = std::process::Command::new("open").arg(p).spawn(); }
 
-pub fn init() {}
+/// 拖放的目的地：最前面的 Finder 視窗所在資料夾，否則桌面
+pub fn front_folder() -> PathBuf {
+    let script = r#"tell application "System Events" to set fa to name of first process whose frontmost is true
+if fa is "Finder" then
+  tell application "Finder"
+    if (count of Finder windows) > 0 then return POSIX path of (target of front Finder window as alias)
+  end tell
+end if
+return POSIX path of (path to desktop folder)"#;
+    let out = std::process::Command::new("osascript").args(["-e", script]).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if out.is_empty() { crate::core::home_dir().join("Desktop") } else { PathBuf::from(out) }
+}
+
+/// 本機送一個 Esc，取消越過邊緣時卡住的拖曳
+pub fn cancel_local_drag() {
+    let mut i = Injector::new();
+    i.key(0x1B, true);
+    i.key(0x1B, false);
+}
+
+/// 強制結束其他 KVMesh
+pub fn no_inherit<T>(_s: &T) {}
+
+pub fn kill_other_instances() -> usize {
+    let me = std::process::id();
+    let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let mut n = 0;
+    for l in out.lines() {
+        let l = l.trim();
+        let Some((pid, comm)) = l.split_once(' ') else { continue };
+        let Ok(pid) = pid.parse::<u32>() else { continue };
+        let base = comm.trim().rsplit('/').next().unwrap_or("").to_lowercase();
+        if pid != me && base == "kvmesh" {
+            if std::process::Command::new("kill").args(["-9", &pid.to_string()]).status().map_or(false, |s| s.success()) { n += 1; }
+        }
+    }
+    if n > 0 { std::thread::sleep(std::time::Duration::from_millis(300)); }
+    n
+}
+
+pub fn init() {
+    unsafe {
+        // 拉回游標後不要有 0.25 秒的輸入凍結
+        CGSetLocalEventsSuppressionInterval(0.0);
+        // 允許在背景隱藏游標
+        let k = CFStringCreateWithCString(std::ptr::null_mut(), b"SetsCursorInBackground\0".as_ptr() as *const i8, 0x08000100);
+        let c = _CGSDefaultConnection();
+        CGSSetConnectionProperty(c, c, k, kCFBooleanTrue);
+    }
+}
+
+extern "C" { fn pthread_set_qos_class_self_np(q: u32, p: i32) -> i32; }
+/// 目前執行緒設為最高優先（使用者互動 QoS）
+pub fn boost_thread() { unsafe { pthread_set_qos_class_self_np(0x21, 0); } }
+
+pub fn set_game_accel(_off: bool) {}

@@ -1,17 +1,72 @@
 // 被控端：接受主控端連線，注入鍵鼠
 use crate::core::*;
+use crate::fast;
 use crate::files;
 use crate::plat;
 use std::io::BufReader;
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static GEN: AtomicU64 = AtomicU64::new(0);
+/// 目前有效的 UDP token 與主控端 IP
+static SESSION: Mutex<Option<(u64, IpAddr)>> = Mutex::new(None);
+/// 送訊息給目前的主控（佈局、遊戲模式）
+static MASTER: Mutex<Option<TcpStream>> = Mutex::new(None);
+
+pub fn send_to_master(m: &Msg) -> bool {
+    let mut g = MASTER.lock().unwrap();
+    match g.as_mut() { Some(s) => send_msg(s, m).is_ok(), None => false }
+}
+
+type Inj = Arc<Mutex<plat::Injector>>;
 
 pub fn start(shared: Shared) -> Result<(), String> {
     let l = TcpListener::bind(("0.0.0.0", CTRL_PORT)).map_err(|e| format!("控制埠 {CTRL_PORT} 綁定失敗：{e}"))?;
-    let inj = Arc::new(Mutex::new(plat::Injector::new()));
+    let u = UdpSocket::bind(("0.0.0.0", CTRL_PORT)).map_err(|e| format!("UDP {CTRL_PORT} 綁定失敗：{e}"))?;
+    crate::plat::no_inherit(&l); crate::plat::no_inherit(&u);
+    let inj: Inj = Arc::new(Mutex::new(plat::Injector::new()));
+
+    // UDP 快速通道：最高優先執行緒，收到就注入
+    let inj2 = inj.clone();
+    let sh_perf = shared.clone();
+    spawn(move || {
+        plat::boost_thread();
+        let mut buf = [0u8; 64];
+        let mut dedup = fast::Dedup::new();
+        let (mut win, mut cnt, mut last_seq, mut lost, mut last_t, mut gap) = (std::time::Instant::now(), 0u32, 0u32, 0u32, std::time::Instant::now(), 0f32);
+        loop {
+            let Ok((n, from)) = u.recv_from(&mut buf) else { continue };
+            let Some((token, seq, m)) = fast::decode(&buf[..n]) else { continue };
+            let ok = matches!(*SESSION.lock().unwrap(), Some((t, ip)) if t == token && ip == from.ip());
+            if !ok { continue; }
+            if fast::copies(&m) > 1 && dedup.seen(seq) { continue; }
+            // 效能統計：每秒更新一次
+            let now = std::time::Instant::now();
+            if !matches!(m, Msg::UPing { .. }) {
+                cnt += 1;
+                if last_seq != 0 && seq > last_seq + 1 && seq - last_seq < 1000 { lost += seq - last_seq - 1; }
+                if seq > last_seq { last_seq = seq; }
+                gap = gap.max(now.duration_since(last_t).as_secs_f32() * 1000.0);
+                last_t = now;
+            }
+            if now.duration_since(win).as_millis() >= 1000 {
+                let mut st = sh_perf.lock();
+                st.perf.pps = cnt;
+                st.perf.loss = if cnt + lost > 0 { lost as f32 * 100.0 / (cnt + lost) as f32 } else { 0.0 };
+                st.perf.gap_ms = if cnt > 1 { gap } else { 0.0 };
+                drop(st);
+                sh_perf.repaint();
+                win = now; cnt = 0; lost = 0; gap = 0.0;
+            }
+            if let Msg::UPing { ts: t } = m {
+                if let Some(p) = fast::encode(&Msg::UPong { ts: t }, token, seq) { let _ = u.send_to(&p, from); }
+                continue;
+            }
+            apply(&mut inj2.lock().unwrap(), m);
+        }
+    });
+
     let sh = shared.clone();
     spawn(move || {
         for s in l.incoming().flatten() {
@@ -20,15 +75,32 @@ pub fn start(shared: Shared) -> Result<(), String> {
             spawn(move || {
                 let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
                 if let Err(e) = handle(&sh, s, &inj, ip) { sh.log(format!("主控端 {ip} 連線結束：{e}")); }
+                {
+                    let mut st = sh.lock();
+                    if st.links.get("主控") == Some(&ip) { st.links.remove("主控"); }
+                    let ips = ip.to_string();
+                    for p in st.peers.values_mut() { if p.ip == ips || p.role == "server" { p.connected = false; } }
+                }
+                sh.repaint();
                 if let Ok(mut i) = inj.lock() { i.release_all(); }
             });
         }
     });
-    start_discovery(shared, Arc::new(|_, _, _| {}));
     Ok(())
 }
 
-fn handle(shared: &Shared, mut s: TcpStream, inj: &Mutex<plat::Injector>, ip: IpAddr) -> std::io::Result<()> {
+fn apply(i: &mut plat::Injector, m: Msg) {
+    match m {
+        Msg::Pos { x, y } => i.mouse_to(x, y),
+        Msg::Rel { dx, dy } => i.mouse_rel(dx, dy),
+        Msg::Btn { b, down } => i.button(b, down),
+        Msg::Wheel { dx, dy } => i.wheel(dx, dy),
+        Msg::Key { vk, down } => i.key(vk, down),
+        _ => {}
+    }
+}
+
+fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::Result<()> {
     let my_gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     s.set_nodelay(true)?;
     let mut r = BufReader::new(s.try_clone()?);
@@ -49,19 +121,37 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Mutex<plat::Injector>, ip: Ip
         }
     }
     send_msg(&mut s, &Msg::Ok)?;
+    let token = u64::from_str_radix(&nonce()[..16], 16).unwrap_or(1) | 1;
+    *SESSION.lock().unwrap() = Some((token, ip));
+    {
+        let mut st = shared.lock();
+        st.links.retain(|_, v| *v != ip);
+        st.links.insert("主控".into(), ip);
+        // 主控可能用 Tailscale IP 連進來、卻用區網 IP 廣播，所以用角色判斷
+        let ips = ip.to_string();
+        for p in st.peers.values_mut() { p.connected = p.ip == ips || p.role == "server"; }
+    }
+    send_msg(&mut s, &Msg::Session { token })?;
     shared.log(format!("主控端已連入：{ip}{}", if trusted { "（Tailscale／信任）" } else { "（已驗證配對碼）" }));
+    *MASTER.lock().unwrap() = s.try_clone().ok();
     let wr = Arc::new(Mutex::new(s));
     loop {
         let m = read_msg(&mut r)?;
         if GEN.load(Ordering::SeqCst) != my_gen { return Ok(()); } // 被新連線取代
         let mut i = inj.lock().unwrap();
         match m {
-            Msg::Pos { x, y } => i.mouse_to(x, y),
-            Msg::Btn { b, down } => i.button(b, down),
-            Msg::Wheel { dx, dy } => i.wheel(dx, dy),
-            Msg::Key { vk, down } => i.key(vk, down),
             Msg::Clip { text } => files::set_text(&text),
-            Msg::Enter => { shared.lock().active = Some("本機".into()); shared.repaint(); }
+            Msg::GameMode { on } => { shared.lock().game = on; shared.repaint(); }
+            Msg::Stats { rtt } => { shared.lock().perf.rtt = rtt; }
+            Msg::Layout { layout } => {
+                let mut st = shared.lock();
+                if st.cfg.layout != layout {
+                    st.cfg.layout = layout;
+                    st.layout_rev += 1;
+                    save_config(&st.cfg);
+                }
+            }
+            Msg::Enter => { plat::ensure_cursor_visible(); shared.lock().active = Some("本機".into()); shared.repaint(); }
             Msg::Leave { to_ip } => {
                 i.release_all();
                 shared.lock().active = None;
@@ -72,7 +162,7 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Mutex<plat::Injector>, ip: Ip
                 let target = to_ip.and_then(|t| t.parse().ok()).unwrap_or(ip);
                 files::on_leave(shared.clone(), target);
             }
-            _ => {}
+            other => apply(&mut i, other),
         }
     }
 }

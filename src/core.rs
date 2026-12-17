@@ -81,6 +81,16 @@ pub struct Config {
     pub win_to_mac: ModMap,
     pub sync_clipboard: bool,
     pub send_files: bool,
+    /// 碰到這台的實體鍵鼠就自動變成主控
+    pub auto_takeover: bool,
+    /// 上次是這台當主控：啟動時若網路上還沒有主控就自動接回
+    pub prefer_master: bool,
+    /// 「遊戲電腦」：游標一進入就自動鎖定並送相對移動
+    pub game_peers: Vec<String>,
+    /// 遊戲模式效能浮層
+    pub overlay_on: bool,
+    /// 0 左上 1 右上 2 左下 3 右下
+    pub overlay_pos: u8,
 }
 
 impl Default for Config {
@@ -98,6 +108,11 @@ impl Default for Config {
             win_to_mac: ModMap { ctrl: Mod::Ctrl, alt: Mod::Meta, meta: Mod::Alt },
             sync_clipboard: true,
             send_files: true,
+            auto_takeover: false,
+            prefer_master: false,
+            game_peers: vec![],
+            overlay_on: true,
+            overlay_pos: 1,
         }
     }
 }
@@ -153,6 +168,18 @@ pub enum Msg {
     Key { vk: u16, down: bool },
     Clip { text: String },
     Ping,
+    /// 被控端產生的 UDP 快速通道 token
+    Session { token: u64 },
+    /// 主控端同步佈局給被控端
+    Layout { layout: HashMap<String, (i32, i32)> },
+    /// 被控端要求主控把遊戲模式鎖在它身上（或解鎖）
+    GameMode { on: bool },
+    /// 主控每秒送給遊戲電腦的延遲
+    Stats { rtt: f64 },
+    /// 相對移動（遊戲模式）
+    Rel { dx: i32, dy: i32 },
+    UPing { ts: u64 },
+    UPong { ts: u64 },
 }
 
 pub fn send_msg(s: &mut TcpStream, m: &Msg) -> std::io::Result<()> {
@@ -213,6 +240,18 @@ pub fn is_trusted(shared: &Shared, ip: IpAddr) -> bool {
 }
 
 // ---------------- 共用狀態 ----------------
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Perf {
+    /// 每秒收到的輸入封包
+    pub pps: u32,
+    /// 掉包率（%）
+    pub loss: f32,
+    /// 最長封包間隔（ms），越小越順
+    pub gap_ms: f32,
+    /// 來回延遲（ms，主控量）
+    pub rtt: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PeerView {
     pub ip: String,
@@ -222,6 +261,7 @@ pub struct PeerView {
     pub tailscale: bool,
     pub size: (i32, i32),
     pub last_seen: Option<Instant>,
+    pub rtt_ms: Option<f64>,
 }
 
 pub struct State {
@@ -231,6 +271,20 @@ pub struct State {
     pub ts_ips: HashSet<IpAddr>,
     pub running: bool,
     pub active: Option<String>,
+    /// 遊戲模式：鎖定在目前畫面、送相對移動
+    pub game: bool,
+    /// 遊戲模式效能數據（遊戲電腦這端量）
+    pub perf: Perf,
+    /// 目前這台是不是主控
+    pub is_master: bool,
+    /// 成為主控的時間（毫秒），較新的勝出
+    pub epoch: u64,
+    /// 看過的最大主控序號：搶主控時一定比它大，不依賴各台時鐘
+    pub max_epoch: u64,
+    /// 佈局被遠端更新時遞增，讓介面重新讀取
+    pub layout_rev: u64,
+    /// 目前連著的電腦（名稱 → IP），剪貼簿即時同步用
+    pub links: HashMap<String, IpAddr>,
     pub repaint: Option<Box<dyn Fn() + Send>>,
 }
 
@@ -241,7 +295,7 @@ impl Shared {
     pub fn new(cfg: Config) -> Self {
         Shared(Arc::new(Mutex::new(State {
             cfg, log: VecDeque::new(), peers: HashMap::new(), ts_ips: HashSet::new(),
-            running: false, active: None, repaint: None,
+            running: false, active: None, game: false, perf: Perf::default(), is_master: false, epoch: 0, max_epoch: 0, layout_rev: 0, links: HashMap::new(), repaint: None,
         })))
     }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -253,6 +307,10 @@ impl Shared {
         let mut st = self.lock();
         let t = chrono_like();
         st.log.push_back(format!("[{t}] {s}"));
+        // 同時寫一份到 kvmesh.log（放在設定檔旁），方便除錯
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config_path().with_extension("log")) {
+            let _ = writeln!(f, "[{t}] {s}");
+        }
         while st.log.len() > 200 { st.log.pop_front(); }
         if let Some(r) = &st.repaint { r(); }
     }
@@ -268,10 +326,29 @@ fn chrono_like() -> String {
 
 // ---------------- 自動發現 ----------------
 #[derive(Serialize, Deserialize)]
-struct Announce { app: String, name: String, role: String, os: String }
+struct Announce { app: String, name: String, role: String, os: String, #[serde(default)] epoch: u64, #[serde(default)] reply: bool }
 
-pub fn start_discovery(shared: Shared, on_peer: Arc<dyn Fn(String, String, IpAddr) + Send + Sync>) {
-    let sock = match UdpSocket::bind(("0.0.0.0", DISC_PORT)) {
+/// 設為 true 會讓下一次公告立刻送出（搶主控時用）
+pub static ANNOUNCE_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub type OnPeer = Arc<dyn Fn(String, String, IpAddr, u64) + Send + Sync>;
+
+fn my_announce(st: &State) -> Announce {
+    Announce { app: APP_ID.into(), name: st.cfg.name.clone(),
+        role: if st.is_master { "server" } else { "client" }.into(), os: this_os().into(), epoch: st.epoch, reply: false }
+}
+
+pub fn start_discovery(shared: Shared, on_peer: OnPeer) {
+    // 舊行程剛被結束時埠可能還沒釋放，重試幾秒
+    let mut tries = 0;
+    let bound = loop {
+        match UdpSocket::bind(("0.0.0.0", DISC_PORT)) {
+            Err(_) if tries < 20 => { tries += 1; std::thread::sleep(std::time::Duration::from_millis(250)); }
+            r => break r,
+        }
+    };
+    if let Ok(s) = &bound { crate::plat::no_inherit(s); }
+    let sock = match bound {
         Ok(s) => s,
         Err(e) => { shared.log(format!("UDP {DISC_PORT} 綁定失敗：{e}（已有另一個實例在跑？）")); return; }
     };
@@ -289,14 +366,14 @@ pub fn start_discovery(shared: Shared, on_peer: Arc<dyn Fn(String, String, IpAdd
             }
             let (pkt, targets) = {
                 let st = sh.lock();
-                let a = Announce {
-                    app: APP_ID.into(), name: st.cfg.name.clone(),
-                    role: if st.cfg.role == Role::Server { "server" } else { "client" }.into(),
-                    os: this_os().into(),
-                };
+                let a = my_announce(&st);
                 let mut t: Vec<String> = vec!["255.255.255.255".into()];
                 t.extend(st.ts_ips.iter().map(|i| i.to_string()));
                 t.extend(st.cfg.manual_peers.iter().cloned());
+                // 直接送給所有找到過的電腦（廣播過不了 Tailscale，對方也不一定讀得到 Tailscale 清單）
+                t.extend(st.peers.values().map(|p| p.ip.clone()).filter(|i| !i.is_empty()));
+                t.sort();
+                t.dedup();
                 (serde_json::to_vec(&a).unwrap(), t)
             };
             for t in targets {
@@ -304,11 +381,15 @@ pub fn start_discovery(shared: Shared, on_peer: Arc<dyn Fn(String, String, IpAdd
                     let _ = send_sock.send_to(&pkt, SocketAddr::new(ip, DISC_PORT));
                 }
             }
-            std::thread::sleep(Duration::from_secs(2));
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                if ANNOUNCE_NOW.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
+            }
         }
     });
 
     // 接收公告
+    let reply_sock = sock.try_clone().unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 1500];
         loop {
@@ -331,8 +412,15 @@ pub fn start_discovery(shared: Shared, on_peer: Arc<dyn Fn(String, String, IpAdd
                 p.last_seen = Some(Instant::now());
             }
             shared.repaint();
+            // 收到主控端公告時直接回報自己（Android 等讀不到 Tailscale 清單的裝置靠這個被找到）
+            // 收到公告一律回覆自己的狀態，讓雙方都看得到對方（回覆不再回覆，避免無限互傳）
+            if !a.reply {
+                let mut me = my_announce(&shared.lock());
+                me.reply = true;
+                let _ = reply_sock.send_to(&serde_json::to_vec(&me).unwrap(), from);
+            }
             let ip = shared.lock().peers[&a.name].ip.parse().unwrap_or(ip);
-            on_peer(a.name, a.role, ip);
+            on_peer(a.name, a.role, ip, a.epoch);
         }
     });
 }
