@@ -1,0 +1,23 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            out: target/release/kvmesh.exe
+          - os: macos-latest
+            out: dist/KVMesh.app
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Windows'
+        run: cargo build --release
+      - if: runner.os == 'macOS'
+        run: ./bundle_mac.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kvmesh-${{ runner.os }}
+          path: ${{ matrix.out }}
