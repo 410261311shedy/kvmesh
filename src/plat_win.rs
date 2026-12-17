@@ -69,6 +69,21 @@ pub fn no_inherit<T: std::os::windows::io::AsRawSocket>(s: &T) {
     unsafe { SetHandleInformation(s.as_raw_socket() as usize as *mut core::ffi::c_void, 1, 0); }
 }
 
+/// 從托盤打開時把視窗叫回來（隱藏的視窗 eframe 不一定會處理指令）
+pub fn show_main_window() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn FindWindowW(c: *const u16, t: *const u16) -> H;
+        fn ShowWindow(h: H, cmd: i32) -> i32;
+        fn SetForegroundWindow(h: H) -> i32;
+    }
+    let t: Vec<u16> = "KVMesh\0".encode_utf16().collect();
+    unsafe {
+        let h = FindWindowW(std::ptr::null(), t.as_ptr());
+        if !h.is_null() { ShowWindow(h, 9); SetForegroundWindow(h); }
+    }
+}
+
 pub fn kill_other_instances() -> usize {
     let me = std::process::id();
     let mut n = 0;

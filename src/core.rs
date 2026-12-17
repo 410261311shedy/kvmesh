@@ -91,6 +91,10 @@ pub struct Config {
     pub overlay_on: bool,
     /// 0 左上 1 右上 2 左下 3 右下
     pub overlay_pos: u8,
+    /// 關閉視窗時縮到托盤
+    pub tray: bool,
+    /// 開啟時不顯示視窗
+    pub start_hidden: bool,
 }
 
 impl Default for Config {
@@ -113,6 +117,8 @@ impl Default for Config {
             game_peers: vec![],
             overlay_on: true,
             overlay_pos: 1,
+            tray: true,
+            start_hidden: false,
         }
     }
 }

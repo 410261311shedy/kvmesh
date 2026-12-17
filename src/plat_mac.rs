@@ -331,6 +331,16 @@ pub fn cancel_local_drag() {
 /// 強制結束其他 KVMesh
 pub fn no_inherit<T>(_s: &T) {}
 
+/// 把 App 帶到前景（從托盤打開時）
+pub fn show_main_window() {
+    unsafe {
+        let send_id: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_b: extern "C" fn(Ref, Ref, bool) = std::mem::transmute(objc_msgSend as *const ());
+        let app = send_id(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
+        send_b(app, sel_registerName(c"activateIgnoringOtherApps:".as_ptr()), true);
+    }
+}
+
 pub fn kill_other_instances() -> usize {
     let me = std::process::id();
     let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();

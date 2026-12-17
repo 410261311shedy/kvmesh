@@ -181,6 +181,8 @@ fn connect(eng: E, name: String, ip: IpAddr) {
         e.connecting.remove(&name);
         let layout = e.shared.lock().cfg.layout.clone();
         let _ = tx.send(Msg::Layout { layout });
+        // 同名電腦重新連上（對方重開）：如果游標正在那台，先回本機，避免輸入被送到新連線
+        if e.active.as_deref() == Some(name2.as_str()) { let (w, h) = e.size; e.go_local(w / 2, h / 2); e.shared.log(format!("{name2} 重新連線，游標先回本機")); }
         e.clients.insert(name2.clone(), Client { tx, os: os.clone(), w, h, ip, token, stream: s.try_clone().unwrap(), last_pong: Instant::now() });
     }
     {

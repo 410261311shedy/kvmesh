@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="desc">讓電腦上的 KVMesh 用鍵盤滑鼠控制這台手機：顯示游標、點擊、滑動、輸入文字。只接受 Tailscale 或同區網、配對碼正確的電腦。</string>
+</resources>

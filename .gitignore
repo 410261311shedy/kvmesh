@@ -2,3 +2,4 @@ target/
 dist/
 kvmesh.json
 .DS_Store
+android/build/

@@ -26,15 +26,58 @@ struct App {
     layout_rev: u64,
     waiting_perm: bool,
     last_try: std::time::Instant,
+    _tray: Option<tray_icon::TrayIcon>,
+    tray_hint: bool,
+}
+
+/// 系統托盤：關閉視窗後留在背景執行
+fn make_tray(ctx: egui::Context) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new();
+    let show = MenuItem::new("顯示 KVMesh", true, None);
+    let master = MenuItem::new("成為主控", true, None);
+    let quit = MenuItem::new("結束 KVMesh", true, None);
+    menu.append_items(&[&show, &master, &PredefinedMenuItem::separator(), &quit]).ok()?;
+    let (show_id, master_id, quit_id) = (show.id().clone(), master.id().clone(), quit.id().clone());
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        if e.id == show_id { show_window(&ctx); }
+        else if e.id == master_id { server::become_master(); ctx.request_repaint(); }
+        else if e.id == quit_id { plat::set_game_accel(false); std::process::exit(0); }
+    }));
+    // 32×32 圖示：圓角方塊裡兩個小螢幕
+    let n = 32usize;
+    let mut px = vec![0u8; n * n * 4];
+    for y in 0..n { for x in 0..n {
+        let (fx, fy) = (x as f32, y as f32);
+        let r = 6.0f32;
+        let (cx, cy) = (fx.clamp(r, n as f32 - 1.0 - r), fy.clamp(r, n as f32 - 1.0 - r));
+        let inside = (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r;
+        if !inside { continue; }
+        let screen = (y >= 9 && y <= 20) && ((x >= 5 && x <= 14) || (x >= 17 && x <= 26));
+        let c: [u8; 4] = if screen { [255, 255, 255, 255] } else { [46, 140, 90, 255] };
+        px[(y * n + x) * 4..][..4].copy_from_slice(&c);
+    }}
+    let icon = tray_icon::Icon::from_rgba(px, n as u32, n as u32).ok()?;
+    tray_icon::TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("KVMesh").with_icon(icon).build().ok()
+}
+
+fn show_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    plat::show_main_window();
+    ctx.request_repaint();
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext, shared: Shared) -> Self {
         load_cjk_font(&cc.egui_ctx);
+        let tray = make_tray(cc.egui_ctx.clone());
         let ctx = cc.egui_ctx.clone();
         shared.lock().repaint = Some(Box::new(move || ctx.request_repaint()));
         let cfg = shared.lock().cfg.clone();
-        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now() };
+        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false };
+        if app.cfg.start_hidden && app._tray.is_some() { cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         if app.cfg.autostart { app.start(); }
         app
     }
@@ -224,6 +267,12 @@ fn mod_combo(ui: &mut egui::Ui, id: &str, from: Mod, src_os: &str, dst_os: &str,
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 按關閉：有托盤就縮到背景，不結束
+        if self._tray.is_some() && self.cfg.tray && ui.ctx().input(|i| i.viewport().close_requested()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if !self.tray_hint { self.tray_hint = true; self.shared.log("已縮到系統托盤，在背景繼續執行；從托盤圖示可重新打開或結束"); }
+        }
         self.overlay(ui.ctx());
         // 主控狀態由引擎改寫，介面這邊跟著同步，避免存設定時蓋回舊值
         self.cfg.prefer_master = self.shared.lock().cfg.prefer_master;
@@ -346,6 +395,10 @@ impl eframe::App for App {
                                 .show_ui(ui, |ui| { for (i, n) in ["左上", "右上", "左下", "右下"].iter().enumerate() { ui.selectable_value(&mut self.cfg.overlay_pos, i as u8, *n); } });
                         });
                         ui.weak("顯示在遊戲電腦的螢幕上，滑鼠可穿透");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.cfg.tray, "關閉視窗時縮到系統托盤（背景執行）");
+                        ui.checkbox(&mut self.cfg.start_hidden, "開啟時直接在背景執行");
                     });
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("螢幕佈局").strong());
