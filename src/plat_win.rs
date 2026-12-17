@@ -205,7 +205,7 @@ pub fn start_capture(cb: Cb) -> Result<(), String> {
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
     });
-    if rx.recv().unwrap_or(false) { Ok(()) } else { Err("無法安裝鍵鼠 Hook".into()) }
+    if rx.recv().unwrap_or(false) { Ok(()) } else { Err(t!("無法安裝鍵鼠 Hook").into()) }
 }
 
 pub fn screen_size() -> (i32, i32) { unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) } }

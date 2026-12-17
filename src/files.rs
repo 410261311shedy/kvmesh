@@ -68,7 +68,7 @@ pub fn start_clip_watcher(shared: Shared) {
         }
         match encode_clip_image() {
             Some((png, w, h)) => {
-                shared.log(format!("同步剪貼簿圖片 {w}×{h}（{:.1} MB）", png.len() as f64 / 1e6));
+                shared.log(t!("同步剪貼簿圖片 {}×{}（{} MB）", w, h, format!("{:.1}", png.len() as f64 / 1e6)));
                 broadcast(&shared, CLIP_IMG, png, None);
             }
             None => {}
@@ -103,7 +103,7 @@ fn broadcast(shared: &Shared, name: &'static str, data: Vec<u8>, except: Option<
             let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &*data))
                 .and_then(|_| send_files_quiet(&sh, ip, &[path.clone()], false, true));
             let _ = std::fs::remove_dir_all(&dir);
-            if let Err(e) = r { sh.log(format!("剪貼簿同步到 {ip} 失敗：{e}")); }
+            if let Err(e) = r { sh.log(t!("剪貼簿同步到 {} 失敗：{}", ip, e)); }
         });
     }
 }
@@ -141,7 +141,7 @@ pub fn on_leave_with(shared: Shared, target: IpAddr, dragging: bool) {
         };
         if files.is_empty() { return; }
         if let Err(e) = send_files(&shared, target, &files, reveal) {
-            shared.log(format!("傳送檔案失敗：{e}"));
+            shared.log(t!("傳送檔案失敗：{}", e));
         }
     });
 }
@@ -163,7 +163,7 @@ fn send_files_quiet(shared: &Shared, ip: IpAddr, files: &[PathBuf], reveal: bool
     let mut list = vec![];
     for f in files { walk(f.parent().unwrap_or(Path::new("")), f, &mut list); }
     let total: u64 = list.iter().filter_map(|(_, p)| p.metadata().ok()).map(|m| m.len()).sum();
-    if !quiet { shared.log(format!("傳送 {} 個檔案（{:.1} MB）→ {ip}", list.len(), total as f64 / 1e6)); }
+    if !quiet { shared.log(t!("傳送 {} 個檔案（{} MB）→ {}", list.len(), format!("{:.1}", total as f64 / 1e6), ip)); }
     let mut s = TcpStream::connect_timeout(&SocketAddr::new(ip, FILE_PORT), Duration::from_secs(4))?;
     let mut r = BufReader::new(s.try_clone()?);
     let mut line = String::new();
@@ -192,19 +192,19 @@ fn send_files_quiet(shared: &Shared, ip: IpAddr, files: &[PathBuf], reveal: bool
     line.clear();
     r.read_line(&mut line)?; // 等對方確認
     let secs = t0.elapsed().as_secs_f64().max(0.001);
-    if !quiet { shared.log(format!("傳送完成，{:.1} 秒，{:.1} MB/s", secs, total as f64 / 1e6 / secs)); }
+    if !quiet { shared.log(t!("傳送完成，{} 秒，{} MB/s", format!("{:.1}", secs), format!("{:.1}", total as f64 / 1e6 / secs))); }
     Ok(())
 }
 
 pub fn start_receiver(shared: Shared) {
     let l = match TcpListener::bind(("0.0.0.0", FILE_PORT)).inspect(|l| crate::plat::no_inherit(l)) {
         Ok(l) => l,
-        Err(e) => { shared.log(format!("檔案埠 {FILE_PORT} 綁定失敗：{e}")); return; }
+        Err(e) => { shared.log(t!("檔案埠 {} 綁定失敗：{}", FILE_PORT, e)); return; }
     };
     spawn(move || {
         for s in l.incoming().flatten() {
             let sh = shared.clone();
-            spawn(move || { if let Err(e) = receive(&sh, s) { sh.log(format!("接收檔案失敗：{e}")); } });
+            spawn(move || { if let Err(e) = receive(&sh, s) { sh.log(t!("接收檔案失敗：{}", e)); } });
         }
     });
 }
@@ -220,7 +220,7 @@ fn receive(shared: &Shared, mut s: TcpStream) -> std::io::Result<()> {
         let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
         let pin = shared.lock().cfg.pin.clone();
         if v.get("mac").and_then(|m| m.as_str()) != Some(hmac_hex(&pin, &n).as_str()) {
-            shared.log(format!("拒絕來自 {ip} 的檔案（配對碼不符）"));
+            shared.log(t!("拒絕來自 {} 的檔案（配對碼不符）", ip));
             return Ok(());
         }
     } else {
@@ -249,8 +249,8 @@ fn receive(shared: &Shared, mut s: TcpStream) -> std::io::Result<()> {
                 let _ = std::fs::remove_file(path);
                 let _ = std::fs::remove_dir(&dir);
                 match r {
-                    Ok(()) => if special.as_deref() == Some(CLIP_IMG) { shared.log("收到剪貼簿圖片，可以直接貼上") },
-                    Err(e) => shared.log(format!("設定剪貼簿失敗：{e}")),
+                    Ok(()) => if special.as_deref() == Some(CLIP_IMG) { shared.log(t!("收到剪貼簿圖片，可以直接貼上")) },
+                    Err(e) => shared.log(t!("設定剪貼簿失敗：{}", e)),
                 }
                 // 主控端轉送給其他被控端
                 if shared.lock().is_master {
@@ -274,11 +274,11 @@ fn receive(shared: &Shared, mut s: TcpStream) -> std::io::Result<()> {
                     if std::fs::rename(t, &target).is_ok() { moved += 1; }
                 }
                 let _ = std::fs::remove_dir(&dir);
-                shared.log(format!("拖放收到 {count} 個檔案 → {}（{moved} 項）", dest.display()));
+                shared.log(t!("拖放收到 {} 個檔案 → {}（{} 項）", count, dest.display(), moved));
             } else if count > 0 {
                 plat::set_clip_files(&tops);
                 mark_own_write();
-                shared.log(format!("收到 {count} 個檔案 → {}（已放進剪貼簿，按 Cmd/Ctrl+V 貼上）", dir.display()));
+                shared.log(t!("收到 {} 個檔案 → {}（已放進剪貼簿，按 Cmd/Ctrl+V 貼上）", count, dir.display()));
             }
             return Ok(());
         }

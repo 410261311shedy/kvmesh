@@ -29,7 +29,7 @@ impl Mod {
             (Mod::Meta, "mac") => "Command ⌘",
             (Mod::Ctrl, _) => "Ctrl",
             (Mod::Alt, _) => "Alt",
-            (Mod::Meta, _) => "Win (開始)",
+            (Mod::Meta, _) => "Win",
         }
     }
     fn of_vk(vk: u16) -> Option<(Mod, bool)> {
@@ -103,6 +103,64 @@ pub struct Config {
     pub disp_res: u8,
     /// 幀率上限：0＝依畫質
     pub disp_fps: u32,
+    /// 介面語言：空字串＝跟隨系統；zh、en、ja、ko、es
+    pub lang: String,
+    /// 自訂快捷鍵
+    pub hotkeys: Hotkeys,
+}
+
+/// 一組快捷鍵：修飾鍵＋一個按鍵（Windows VK 碼；0＝停用）
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct Hotkey { pub ctrl: bool, pub alt: bool, pub shift: bool, pub meta: bool, pub vk: u16 }
+
+impl Hotkey {
+    pub const fn ctrl_alt(vk: u16) -> Self { Hotkey { ctrl: true, alt: true, shift: false, meta: false, vk } }
+    /// 這次按鍵是否符合（修飾鍵要完全一樣，避免 Ctrl+Alt+Shift+Q 也觸發）
+    pub fn hit(&self, vk: u16, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool {
+        self.vk != 0 && self.vk == vk && self.ctrl == ctrl && self.alt == alt && self.shift == shift && self.meta == meta
+    }
+    pub fn label(&self) -> String {
+        if self.vk == 0 { return crate::i18n::tr("未設定").into(); }
+        let mac = cfg!(target_os = "macos");
+        let mut v: Vec<String> = vec![];
+        if self.ctrl { v.push(if mac { "Control" } else { "Ctrl" }.into()); }
+        if self.alt { v.push(if mac { "Option" } else { "Alt" }.into()); }
+        if self.shift { v.push("Shift".into()); }
+        if self.meta { v.push(if mac { "Cmd" } else { "Win" }.into()); }
+        v.push(vk_name(self.vk));
+        v.join(" + ")
+    }
+}
+
+/// VK 碼轉成看得懂的按鍵名稱
+pub fn vk_name(vk: u16) -> String {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x08 => "Backspace".into(), 0x09 => "Tab".into(), 0x0D => "Enter".into(), 0x1B => "Esc".into(),
+        0x20 => "Space".into(), 0x21 => "PageUp".into(), 0x22 => "PageDown".into(), 0x23 => "End".into(), 0x24 => "Home".into(),
+        0x25 => "Left".into(), 0x26 => "Up".into(), 0x27 => "Right".into(), 0x28 => "Down".into(),
+        0x2D => "Insert".into(), 0x2E => "Delete".into(), 0x13 => "Pause".into(), 0x91 => "ScrollLock".into(), 0x2C => "PrintScreen".into(),
+        0xBA => ";".into(), 0xBB => "=".into(), 0xBC => ",".into(), 0xBD => "-".into(), 0xBE => ".".into(), 0xBF => "/".into(),
+        0xC0 => "`".into(), 0xDB => "[".into(), 0xDC => "\\".into(), 0xDD => "]".into(), 0xDE => "'".into(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+/// 三個快捷動作
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct Hotkeys { pub home: Hotkey, pub master: Hotkey, pub game: Hotkey }
+
+impl Default for Hotkeys {
+    fn default() -> Self { Hotkeys { home: Hotkey::ctrl_alt(0x51), master: Hotkey::ctrl_alt(0x4D), game: Hotkey::ctrl_alt(0x47) } }
+}
+
+impl Hotkeys {
+    pub fn get_mut(&mut self, i: u8) -> &mut Hotkey { match i { 0 => &mut self.home, 1 => &mut self.master, _ => &mut self.game } }
+    pub fn get(&self, i: u8) -> Hotkey { match i { 0 => self.home, 1 => self.master, _ => self.game } }
 }
 
 impl Default for Config {
@@ -131,6 +189,8 @@ impl Default for Config {
             disp_preset: 0,
             disp_res: 0,
             disp_fps: 0,
+            lang: String::new(),
+            hotkeys: Hotkeys::default(),
         }
     }
 }
@@ -310,6 +370,10 @@ pub struct State {
     /// 目前連著的電腦（名稱 → IP），剪貼簿即時同步用
     pub links: HashMap<String, IpAddr>,
     pub repaint: Option<Box<dyn Fn() + Send>>,
+    /// 正在錄製哪個快捷鍵（0 回到本機、1 成為主控、2 遊戲模式）
+    pub recording: Option<u8>,
+    /// 錄到的結果：(哪一個, 組合鍵；None＝取消)
+    pub recorded: Option<(u8, Option<Hotkey>)>,
 }
 
 #[derive(Clone)]
@@ -319,7 +383,7 @@ impl Shared {
     pub fn new(cfg: Config) -> Self {
         Shared(Arc::new(Mutex::new(State {
             cfg, log: VecDeque::new(), peers: HashMap::new(), ts_ips: HashSet::new(),
-            running: false, active: None, game: false, perf: Perf::default(), display_stat: None, is_master: false, epoch: 0, max_epoch: 0, layout_rev: 0, links: HashMap::new(), repaint: None,
+            running: false, active: None, game: false, perf: Perf::default(), display_stat: None, is_master: false, epoch: 0, max_epoch: 0, layout_rev: 0, links: HashMap::new(), repaint: None, recording: None, recorded: None,
         })))
     }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -374,7 +438,7 @@ pub fn start_discovery(shared: Shared, on_peer: OnPeer) {
     if let Ok(s) = &bound { crate::plat::no_inherit(s); }
     let sock = match bound {
         Ok(s) => s,
-        Err(e) => { shared.log(format!("UDP {DISC_PORT} 綁定失敗：{e}（已有另一個實例在跑？）")); return; }
+        Err(e) => { shared.log(t!("UDP {} 綁定失敗：{}（已有另一個實例在跑？）", DISC_PORT, e)); return; }
     };
     let _ = sock.set_broadcast(true);
     let send_sock = sock.try_clone().unwrap();

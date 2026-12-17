@@ -63,7 +63,7 @@ impl Rx {
 pub fn start_receiver(shared: Shared) {
     let sock = match UdpSocket::bind(("0.0.0.0", PORT)) {
         Ok(s) => s,
-        Err(e) => { shared.log(format!("延伸螢幕埠 {PORT} 無法使用：{e}")); return; }
+        Err(e) => { shared.log(t!("延伸螢幕埠 {} 無法使用：{}", PORT, e)); return; }
     };
     crate::plat::no_inherit(&sock);
     let rx = Arc::new(Rx {
@@ -99,7 +99,7 @@ pub fn start_receiver(shared: Shared) {
             let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
             if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
             if ty != 1 { continue; }
-            if !started { started = true; shared.log(format!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
+            if !started { started = true; shared.log(t!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
             if frame != cur {
                 if !parts.is_empty() && frame > cur { need_key = true; } // 上一格沒收齊：畫面壞了，要關鍵畫格
                 // 舊的封包就丟；但主控重開串流時編號會從頭算：關鍵畫格或停了一秒以上就當新串流
@@ -161,12 +161,12 @@ impl Dec {
     fn new(shared: &Shared) -> Option<Dec> {
         #[cfg(windows)]
         match crate::mfdec::MfDecoder::new() {
-            Ok(d) => { shared.log("延伸螢幕：使用 Windows 內建 H.264 解碼器"); return Some(Dec::Mf(d)); }
-            Err(e) => shared.log(format!("Windows 內建解碼器無法使用（{e}），改用軟體解碼")),
+            Ok(d) => { shared.log(t!("延伸螢幕：使用 Windows 內建 H.264 解碼器")); return Some(Dec::Mf(d)); }
+            Err(e) => shared.log(t!("Windows 內建解碼器無法使用（{}），改用軟體解碼", e)),
         }
         match openh264::decoder::Decoder::new() {
             Ok(d) => Some(Dec::Oh(d)),
-            Err(e) => { shared.log(format!("無法建立 H.264 解碼器：{e}")); None }
+            Err(e) => { shared.log(t!("無法建立 H.264 解碼器：{}", e)); None }
         }
     }
 
@@ -222,18 +222,18 @@ pub fn pretty_stat(s: &str) -> String {
     let (fps, mbps, lat, rtt, loss, res) = (get("fps"), get("mbps"), get("latency"), get("rtt"), get("loss"), get("res"));
     let rtt_v: f32 = rtt.parse().unwrap_or(0.0);
     let loss_v: u32 = loss.parse().unwrap_or(0);
-    let net = if loss_v > 0 || rtt_v > 120.0 { "網路不穩" } else if rtt_v > 40.0 { "網路普通" } else { "網路良好" };
+    let net = if loss_v > 0 || rtt_v > 120.0 { t!("網路不穩") } else if rtt_v > 40.0 { t!("網路普通") } else { t!("網路良好") };
     let lat = if lat.starts_with('-') { "—".into() } else { format!("{lat} ms") };
-    format!("{fps} fps · {mbps} Mbps · 延遲 {lat} · {} · {net}", res.replace('x', "×"))
+    t!("{} fps · {} Mbps · 延遲 {} · {} · {}", fps, mbps, lat, res.replace('x', "×"), net)
 }
 
 pub fn start_stream(shared: &Shared, peer: &str, ip: std::net::IpAddr, w: i32, h: i32, side: &str, extra: &[String]) -> Option<Streamer> {
     let exe = std::env::current_exe().ok()?.with_file_name("kvmesh-display");
-    if !exe.exists() { shared.log("找不到 kvmesh-display（延伸螢幕只支援 Mac 主控）"); return None; }
+    if !exe.exists() { shared.log(t!("找不到 kvmesh-display（延伸螢幕只支援 Mac 主控）")); return None; }
     let mut child = Command::new(&exe)
         .args(["--to", &ip.to_string(), "--w", &w.to_string(), "--h", &h.to_string(), "--side", side]).args(extra)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|e| shared.log(format!("無法啟動延伸螢幕：{e}"))).ok()?;
+        .spawn().map_err(|e| shared.log(t!("無法啟動延伸螢幕：{}", e))).ok()?;
     let out = child.stdout.take()?;
     let sh = shared.clone();
     let name = peer.to_string();
@@ -244,12 +244,12 @@ pub fn start_stream(shared: &Shared, peer: &str, ip: std::net::IpAddr, w: i32, h
             if let Some(s) = line.strip_prefix("STAT ") {
                 sh.lock().display_stat = Some(s.to_string());
                 n += 1;
-                if n % 10 == 1 { sh.log(format!("延伸螢幕 {name}：{s}")); }
+                if n % 10 == 1 { sh.log(t!("延伸螢幕 {}：{}", name, s)); }
                 sh.repaint();
             } else if let Some(e) = line.strip_prefix("ERR ") {
-                sh.log(format!("延伸螢幕錯誤：{e}"));
+                sh.log(t!("延伸螢幕錯誤：{}", e));
             } else if line.starts_with("READY") {
-                sh.log(format!("延伸螢幕 {name}：已開始串流（{w}×{h}）。在「系統設定 → 顯示器」可調整位置"));
+                sh.log(t!("延伸螢幕 {}：已開始串流（{}×{}）。在「系統設定 → 顯示器」可調整位置", name, w, h));
             }
         }
         sh.lock().display_stat = None;

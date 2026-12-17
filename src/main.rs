@@ -1,4 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[macro_use]
+mod i18n;
+mod i18n_table;
 mod client;
 mod core;
 mod display;
@@ -40,15 +43,16 @@ struct App {
     disp_n: u32,
     disp_win: std::time::Instant,
     tab: u8,
+    hk_msg: Option<String>,
 }
 
 /// 系統托盤：關閉視窗後留在背景執行
 fn make_tray(ctx: egui::Context) -> Option<tray_icon::TrayIcon> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     let menu = Menu::new();
-    let show = MenuItem::new("顯示 KVMesh", true, None);
-    let master = MenuItem::new("成為主控", true, None);
-    let quit = MenuItem::new("結束 KVMesh", true, None);
+    let show = MenuItem::new(t!("顯示 KVMesh"), true, None);
+    let master = MenuItem::new(t!("成為主控"), true, None);
+    let quit = MenuItem::new(t!("結束 KVMesh"), true, None);
     menu.append_items(&[&show, &master, &PredefinedMenuItem::separator(), &quit]).ok()?;
     let (show_id, master_id, quit_id) = (show.id().clone(), master.id().clone(), quit.id().clone());
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
@@ -88,7 +92,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         shared.lock().repaint = Some(Box::new(move || ctx.request_repaint()));
         let cfg = shared.lock().cfg.clone();
-        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, disp_n: 0, disp_win: std::time::Instant::now(), tab: 0 };
+        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
         if app.cfg.start_hidden && app._tray.is_some() { cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         if app.cfg.autostart { app.start(); }
         app
@@ -120,9 +124,9 @@ impl App {
             Ok(()) => {
                 self.started = true;
                 self.shared.lock().running = true;
-                self.shared.log(format!("已啟動：{}（隨時可按 Ctrl+Alt(Option)+M 搶主控）", self.cfg.name));
+                self.shared.log(t!("已啟動：{}（隨時可按 {} 搶主控）", self.cfg.name, self.cfg.hotkeys.master.label()));
             }
-            Err(e) => self.shared.log(format!("啟動失敗：{e}")),
+            Err(e) => self.shared.log(t!("啟動失敗：{}", e)),
         }
     }
 
@@ -136,7 +140,7 @@ impl App {
         let x = if self.cfg.overlay_pos % 2 == 0 { m } else { sw as f32 - w - m };
         let y = if self.cfg.overlay_pos < 2 { m } else { sh as f32 - h - m - 40.0 };
         let b = egui::ViewportBuilder::default()
-            .with_title("KVMesh 效能").with_decorations(false).with_transparent(true)
+            .with_title(t!("KVMesh 效能")).with_decorations(false).with_transparent(true)
             .with_always_on_top().with_mouse_passthrough(true).with_taskbar(false).with_resizable(false)
             .with_position([x, y]).with_inner_size([w, h]);
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("kvmesh_overlay"), b, |ui, _| {
@@ -147,10 +151,10 @@ impl App {
                     ui.horizontal(|ui| { ui.label(egui::RichText::new(k).size(12.0).color(Color32::LIGHT_GRAY)); ui.label(egui::RichText::new(v).size(12.0).monospace().color(c)); });
                 };
                 ui.spacing_mut().item_spacing.y = 1.0;
-                line(ui, "延遲 RTT", format!("{:.1} ms", perf.rtt), col(perf.rtt < 5.0, perf.rtt < 15.0));
-                line(ui, "輸入頻率", format!("{} /秒", perf.pps), Color32::WHITE);
-                line(ui, "最長間隔", format!("{:.1} ms", perf.gap_ms), col(perf.gap_ms < 20.0, perf.gap_ms < 60.0));
-                line(ui, "掉包", format!("{:.1} %", perf.loss), col(perf.loss < 0.5, perf.loss < 3.0));
+                line(ui, t!("延遲 RTT"), format!("{:.1} ms", perf.rtt), col(perf.rtt < 5.0, perf.rtt < 15.0));
+                line(ui, t!("輸入頻率"), t!("{} /秒", perf.pps), Color32::WHITE);
+                line(ui, t!("最長間隔"), format!("{:.1} ms", perf.gap_ms), col(perf.gap_ms < 20.0, perf.gap_ms < 60.0));
+                line(ui, t!("掉包"), format!("{:.1} %", perf.loss), col(perf.loss < 0.5, perf.loss < 3.0));
             });
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
@@ -194,10 +198,10 @@ impl App {
         if now.duration_since(self.disp_win).as_secs() >= 5 {
             let (_, dec) = *rx.stat.lock().unwrap();
             #[cfg(windows)]
-            let split = { use std::sync::atomic::Ordering::Relaxed; format!("（送入 {:.1}、取出 {:.1}、轉色 {:.1} ms）", mfdec::T_IN.load(Relaxed) as f32 / 1000.0, mfdec::T_OUT.load(Relaxed) as f32 / 1000.0, mfdec::T_CONV.load(Relaxed) as f32 / 1000.0) };
+            let split = { use std::sync::atomic::Ordering::Relaxed; t!("（送入 {}、取出 {}、轉色 {} ms）", format!("{:.1}", mfdec::T_IN.load(Relaxed) as f32 / 1000.0), format!("{:.1}", mfdec::T_OUT.load(Relaxed) as f32 / 1000.0), format!("{:.1}", mfdec::T_CONV.load(Relaxed) as f32 / 1000.0)) };
             #[cfg(not(windows))]
             let split = String::new();
-            self.shared.log(format!("延伸螢幕顯示：{:.0} fps，解碼 {dec:.1} ms{split}，最長間隔 {:.0} ms", self.disp_n as f32 / now.duration_since(self.disp_win).as_secs_f32(), self.disp_gap));
+            self.shared.log(t!("延伸螢幕顯示：{} fps，解碼 {} ms{}，最長間隔 {} ms", format!("{:.0}", self.disp_n as f32 / now.duration_since(self.disp_win).as_secs_f32()), format!("{dec:.1}"), split, format!("{:.0}", self.disp_gap)));
             self.disp_n = 0; self.disp_gap = 0.0; self.disp_win = now;
         }
         if let Some((id, ts)) = shown { rx.shown(id, ts); }
@@ -277,29 +281,51 @@ impl App {
             if is_active { painter.rect_stroke(rect, 8.0, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Inside); }
             let os = if me { this_os() } else { p.map_or("", |p| p.os.as_str()) };
             let icon = match os { "mac" => "Mac", "win" => "Win", _ => "" };
-            painter.text(rect.center() - Vec2::new(0.0, 9.0), Align2::CENTER_CENTER, n, FontId::proportional(14.0), Color32::WHITE);
+            // 名稱放得下就一行，太長自動換行（最多兩行，再長才用 … 收尾）
+            let lay = |size: f32| {
+                let mut job = egui::text::LayoutJob::simple(n.clone(), FontId::proportional(size), Color32::WHITE, rect.width() - 10.0);
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+                job.halign = egui::Align::Center;
+                ui.fonts_mut(|f| f.layout_job(job))
+            };
+            // 一行放得下用 13 號字；要換行就縮成 11.5 號，兩行加狀態列才塞得進方塊
+            let mut name_g = lay(13.0);
+            if name_g.rows.len() > 1 { name_g = lay(11.5); }
+            let total = name_g.size().y + 13.0;
+            // 上面一排留給標識（主控、延伸螢幕、遊戲），名稱從標識下面開始，但不超出方塊底部
+            let top = (rect.center().y - total / 2.0 + 4.0).max(rect.top() + 16.0).min(rect.bottom() - total - 2.0);
+            painter.galley(egui::pos2(rect.center().x, top), name_g.clone(), Color32::WHITE);
+            // 主控標識
+            let is_ctrl = if me { self.shared.lock().is_master } else { p.map_or(false, |p| p.role == "server") };
+            if is_ctrl {
+                let tg = ui.fonts_mut(|f| f.layout_no_wrap(t!("主控").into(), FontId::proportional(10.0), Color32::from_rgb(40, 30, 0)));
+                let br = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 9.0), tg.size() + Vec2::new(10.0, 2.0));
+                painter.rect_filled(br, 6.0, GOLD);
+                painter.galley(br.center() - tg.size() / 2.0, tg, Color32::BLACK);
+            }
             let seen = p.map_or(false, |p| p.last_seen.map_or(false, |t| t.elapsed().as_secs() < 8));
             let any_master = self.shared.lock().is_master || peers.values().any(|p| p.role == "server");
-            let sub = if me { "本機".to_string() } else if online { format!("{icon} 已連線") }
-                else if seen && !any_master { format!("{icon} 待命（等待主控）") }
-                else if seen { format!("{icon} 連線中…") } else { format!("{icon} 離線") };
-            painter.text(rect.center() + Vec2::new(0.0, 12.0), Align2::CENTER_CENTER, sub, FontId::proportional(11.0), Color32::from_gray(220));
+            let sub = if me { t!("本機").to_string() } else if online { format!("{icon} {}", t!("已連線")) }
+                else if seen && !any_master { format!("{icon} {}", t!("待命（等待主控）")) }
+                else if seen { format!("{icon} {}", t!("連線中…")) } else { format!("{icon} {}", t!("離線")) };
+            painter.text(egui::pos2(rect.center().x, top + name_g.size().y + 1.0), Align2::CENTER_TOP, sub, FontId::proportional(11.0), Color32::from_gray(220));
             if !me {
                 let mut is_game = self.cfg.game_peers.contains(n);
                 resp.context_menu(|ui| {
                     let mut is_disp = self.cfg.display_peers.contains(n);
-                    if ui.checkbox(&mut is_disp, "延伸螢幕（Mac 主控把畫面串流過去，用主控鍵鼠）").changed() {
+                    if ui.checkbox(&mut is_disp, t!("延伸螢幕（Mac 主控把畫面串流過去，用主控鍵鼠）")).changed() {
                         if is_disp { self.cfg.display_peers.push(n.clone()); self.cfg.game_peers.retain(|g| g != n); } else { self.cfg.display_peers.retain(|g| g != n); }
                         ui.close();
                     }
-                    if ui.checkbox(&mut is_game, "遊戲電腦（游標進入後自動鎖定）").changed() {
+                    if ui.checkbox(&mut is_game, t!("遊戲電腦（游標進入後自動鎖定）")).changed() {
                         if is_game { self.cfg.game_peers.push(n.clone()); self.cfg.display_peers.retain(|g| g != n); } else { self.cfg.game_peers.retain(|g| g != n); }
                         ui.close();
                     }
-                    if !online && ui.button("從佈局移除").clicked() { remove = Some(n.clone()); ui.close(); }
+                    if !online && ui.button(t!("從佈局移除")).clicked() { remove = Some(n.clone()); ui.close(); }
                 });
-                if self.cfg.display_peers.contains(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, "延伸螢幕", FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
-                if is_game { painter.text(rect.right_top() + Vec2::new(-6.0, 6.0), Align2::RIGHT_TOP, "遊戲", FontId::proportional(10.0), Color32::from_rgb(255, 210, 120)); }
+                if self.cfg.display_peers.contains(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, t!("延伸螢幕"), FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
+                if is_game { painter.text(rect.right_top() + Vec2::new(-6.0, 6.0), Align2::RIGHT_TOP, t!("遊戲"), FontId::proportional(10.0), Color32::from_rgb(255, 210, 120)); }
             }
         }
         if let Some((n, pos)) = drop_to {
@@ -338,7 +364,7 @@ impl eframe::App for App {
         if self._tray.is_some() && self.cfg.tray && ui.ctx().input(|i| i.viewport().close_requested()) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            if !self.tray_hint { self.tray_hint = true; self.shared.log("已縮到系統托盤，在背景繼續執行；從托盤圖示可重新打開或結束"); }
+            if !self.tray_hint { self.tray_hint = true; self.shared.log(t!("已縮到系統托盤，在背景繼續執行；從托盤圖示可重新打開或結束")); }
         }
         self.overlay(ui.ctx());
         if self.display_view(ui) { return; }
@@ -355,7 +381,7 @@ impl eframe::App for App {
             self.status_card(ui);
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                for (i, n) in ["佈局", "延伸螢幕", "遊戲", "設定", "紀錄"].iter().enumerate() {
+                for (i, n) in [t!("佈局"), t!("延伸螢幕"), t!("遊戲"), t!("設定"), t!("紀錄")].iter().enumerate() {
                     let b = egui::Button::selectable(self.tab == i as u8, egui::RichText::new(*n).size(15.0)).min_size(Vec2::new(78.0, 28.0));
                     if ui.add(b).clicked() { self.tab = i as u8; }
                 }
@@ -392,16 +418,18 @@ fn section(ui: &mut egui::Ui, t: &str) { ui.add_space(10.0); ui.label(egui::Rich
 fn os_name(os: &str) -> &str { match os { "mac" => "Mac", "win" => "Windows", "android" => "Android", o => o } }
 
 impl App {
+    fn hk(&self, i: u8) -> String { self.cfg.hotkeys.get(i).label() }
+
     fn header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("KVMesh").size(22.0).strong());
             ui.label(egui::RichText::new(&self.cfg.name).size(15.0).weak());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.started { ui.colored_label(GOOD, "● 執行中"); }
-                else if self.waiting_perm { ui.colored_label(WARN, "● 等待權限（請到系統設定允許輔助使用）"); }
+                if self.started { ui.colored_label(GOOD, t!("● 執行中")); }
+                else if self.waiting_perm { ui.colored_label(WARN, t!("● 等待權限（請到系統設定允許輔助使用）")); }
                 else {
-                    if ui.button("啟動").clicked() { self.start(); }
-                    ui.colored_label(Color32::GRAY, "○ 未啟動");
+                    if ui.button(t!("啟動")).clicked() { self.start(); }
+                    ui.colored_label(Color32::GRAY, t!("○ 未啟動"));
                 }
             });
         });
@@ -416,56 +444,57 @@ impl App {
             (st.is_master, master, st.active.clone(), n_conn, st.display_stat.clone(), st.game)
         };
         let receiving = display::receiving();
+        let (hk_home, hk_master) = (self.hk(0), self.hk(1));
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    let (title, color) = if receiving { ("這台正在當延伸螢幕".to_string(), BLUE) }
-                        else if is_master { ("這台是主控".to_string(), GOLD) }
-                        else if let Some(m) = &master { (format!("由 {m} 控制"), GOOD) }
-                        else { ("還沒有主控".to_string(), WARN) };
+                    let (title, color) = if receiving { (t!("這台正在當延伸螢幕").to_string(), BLUE) }
+                        else if is_master { (t!("這台是主控").to_string(), GOLD) }
+                        else if let Some(m) = &master { (t!("由 {} 控制", m), GOOD) }
+                        else { (t!("還沒有主控").to_string(), WARN) };
                     ui.label(egui::RichText::new(title).size(18.0).strong().color(color));
                     let sub = if receiving {
                         let (fps, _) = display::rx().map(|r| *r.stat.lock().unwrap()).unwrap_or((0, 0.0));
-                        format!("顯示主控的畫面 · {fps} fps · 用主控的鍵盤滑鼠操作")
+                        t!("顯示主控的畫面 · {} fps · 用主控的鍵盤滑鼠操作", fps)
                     } else if is_master {
                         match &active {
-                            Some(a) => format!("游標目前在 {a}{}", if game { "（遊戲模式鎖定中）" } else { "" }),
-                            None => format!("游標在本機 · 已連線 {n_conn} 台 · 滑鼠移到相鄰的邊就切過去"),
+                            Some(a) => format!("{}{}", t!("游標目前在 {}", a), if game { t!("（遊戲模式鎖定中）") } else { "" }),
+                            None => t!("游標在本機 · 已連線 {} 台 · 滑鼠移到相鄰的邊就切過去", n_conn),
                         }
-                    } else if master.is_some() { "這台的鍵盤滑鼠照常可用；想改用這台控制別台，按右邊的按鈕".into() }
-                    else { "在有實體鍵盤滑鼠的那台按「成為主控」".into() };
+                    } else if master.is_some() { t!("這台的鍵盤滑鼠照常可用；想改用這台控制別台，按右邊的按鈕").into() }
+                    else { t!("在有實體鍵盤滑鼠的那台按「成為主控」").into() };
                     hint(ui, &sub);
-                    if let Some(s) = &dstat { ui.label(egui::RichText::new(format!("延伸螢幕：{}", display::pretty_stat(s))).size(12.0).color(BLUE)); }
+                    if let Some(s) = &dstat { ui.label(egui::RichText::new(t!("延伸螢幕：{}", display::pretty_stat(s))).size(12.0).color(BLUE)); }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.started && !is_master && !receiving {
-                        let b = egui::Button::new(egui::RichText::new("成為主控").size(15.0).strong()).min_size(Vec2::new(110.0, 34.0));
-                        if ui.add(b).on_hover_text("快捷鍵 Ctrl + Alt(Option) + M").clicked() { server::become_master(); }
+                        let b = egui::Button::new(egui::RichText::new(t!("成為主控")).size(15.0).strong()).min_size(Vec2::new(110.0, 34.0));
+                        if ui.add(b).on_hover_text(t!("快捷鍵 {}", hk_master)).clicked() { server::become_master(); }
                     }
-                    if is_master && active.is_some() && ui.button("回到本機").on_hover_text("Ctrl + Alt(Option) + Q").clicked() { server::go_home(); }
+                    if is_master && active.is_some() && ui.button(t!("回到本機")).on_hover_text(hk_home.as_str()).clicked() { server::go_home(); }
                 });
             });
         });
     }
 
     fn tab_layout(&mut self, ui: &mut egui::Ui) {
-        hint(ui, "拖動方塊排列位置，滑鼠移到相鄰的邊就切過去。方塊上按右鍵：設為延伸螢幕、遊戲電腦，或移除。");
+        hint(ui, t!("拖動方塊排列位置，滑鼠移到相鄰的邊就切過去。方塊上按右鍵：設為延伸螢幕、遊戲電腦，或移除。"));
         ui.add_space(4.0);
         self.layout_ui(ui);
-        hint(ui, "緊急回到本機：Ctrl + Alt(Option) + Q");
-        section(ui, "電腦清單");
+        hint(ui, &t!("緊急回到本機：{}", self.hk(0)));
+        section(ui, t!("電腦清單"));
         let peers = self.shared.lock().peers.clone();
-        if peers.is_empty() { hint(ui, "搜尋中…同區網或 Tailscale 上開著 KVMesh 的電腦會自動出現"); }
+        if peers.is_empty() { hint(ui, t!("搜尋中…同區網或 Tailscale 上開著 KVMesh 的電腦會自動出現")); }
         egui::Grid::new("peers").striped(true).num_columns(5).spacing([14.0, 6.0]).show(ui, |ui| {
             let mut v: Vec<_> = peers.into_iter().collect();
             v.sort_by(|a, b| a.0.cmp(&b.0));
             for (n, p) in v {
                 let seen = p.last_seen.map_or(false, |t| t.elapsed().as_secs() < 8);
-                let (t, c) = if p.connected { ("已連線", GOOD) } else if seen { ("找到了", WARN) } else { ("離線", Color32::GRAY) };
+                let (t, c) = if p.connected { (t!("已連線"), GOOD) } else if seen { (t!("找到了"), WARN) } else { (t!("離線"), Color32::GRAY) };
                 ui.colored_label(c, t);
                 ui.label(egui::RichText::new(&n).strong());
-                ui.label(format!("{}{}", os_name(&p.os), if p.role == "server" { "（主控）" } else { "" }));
-                ui.label(format!("{}{}", p.ip, if p.tailscale { "（Tailscale）" } else { "" }));
+                ui.label(format!("{}{}", os_name(&p.os), if p.role == "server" { t!("（主控）") } else { "" }));
+                ui.label(format!("{}{}", p.ip, if p.tailscale { " (Tailscale)" } else { "" }));
                 match p.rtt_ms {
                     Some(r) => { ui.colored_label(if r < 5.0 { GOOD } else if r < 30.0 { WARN } else { BAD }, format!("{r:.0} ms")); }
                     None => { ui.label(""); }
@@ -474,14 +503,14 @@ impl App {
             }
         });
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.manual_ip).hint_text("找不到？輸入對方 IP").desired_width(180.0));
-            if ui.button("加入").clicked() && self.manual_ip.trim().parse::<std::net::IpAddr>().is_ok() {
+            ui.add(egui::TextEdit::singleline(&mut self.manual_ip).hint_text(t!("找不到？輸入對方 IP")).desired_width(180.0));
+            if ui.button(t!("加入")).clicked() && self.manual_ip.trim().parse::<std::net::IpAddr>().is_ok() {
                 self.cfg.manual_peers.push(self.manual_ip.trim().into());
                 self.manual_ip.clear();
             }
             let mut rm = None;
             for (i, ip) in self.cfg.manual_peers.iter().enumerate() {
-                if ui.small_button(format!("{ip}  ×")).on_hover_text("移除").clicked() { rm = Some(i); }
+                if ui.small_button(format!("{ip}  ×")).on_hover_text(t!("移除")).clicked() { rm = Some(i); }
             }
             if let Some(i) = rm { self.cfg.manual_peers.remove(i); }
         });
@@ -489,32 +518,32 @@ impl App {
 
     fn tab_display(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(egui::RichText::new("把另一台電腦當這台 Mac 的第二個螢幕").strong());
-            hint(ui, "Mac 會多一個虛擬螢幕，畫面串流到那台全螢幕顯示；視窗可以直接拖過去，用這台的鍵盤滑鼠操作。目前只支援 Mac 當主控。");
+            ui.label(egui::RichText::new(t!("把另一台電腦當這台 Mac 的第二個螢幕")).strong());
+            hint(ui, t!("Mac 會多一個虛擬螢幕，畫面串流到那台全螢幕顯示；視窗可以直接拖過去，用這台的鍵盤滑鼠操作。目前只支援 Mac 當主控。"));
         });
-        section(ui, "要當延伸螢幕的電腦");
+        section(ui, t!("要當延伸螢幕的電腦"));
         let peers: Vec<(String, bool, String)> = {
             let st = self.shared.lock();
             let mut v: Vec<_> = st.peers.iter().filter(|(n, _)| **n != st.cfg.name).map(|(n, p)| (n.clone(), p.connected, p.os.clone())).collect();
             v.sort();
             v
         };
-        if peers.is_empty() { hint(ui, "還沒有找到其他電腦"); }
+        if peers.is_empty() { hint(ui, t!("還沒有找到其他電腦")); }
         for (n, conn, os) in peers {
             let mut on = self.cfg.display_peers.contains(&n);
             ui.horizontal(|ui| {
                 if ui.checkbox(&mut on, egui::RichText::new(&n).strong()).changed() {
                     if on { self.cfg.display_peers.push(n.clone()); self.cfg.game_peers.retain(|g| g != &n); } else { self.cfg.display_peers.retain(|g| g != &n); }
                 }
-                hint(ui, &format!("{} · {}", os_name(&os), if conn { "已連線" } else { "未連線" }));
+                hint(ui, &format!("{} · {}", os_name(&os), if conn { t!("已連線") } else { t!("未連線") }));
             });
         }
-        section(ui, "用途");
+        section(ui, t!("用途"));
         let presets = [
-            ("自動", "依網路自動調整，適合大多數情況"),
-            ("流暢優先", "解析度降到 720p，網路差也順；適合打字、一般操作"),
-            ("畫質優先", "原生解析度、高碼率；適合同一個區網、看設計稿或影片"),
-            ("靜態畫面", "放歌、看文件、儀表板：字清楚、低幀率，畫面不動時幾乎不佔頻寬"),
+            (t!("自動"), t!("依網路自動調整，適合大多數情況")),
+            (t!("流暢優先"), t!("解析度降到 720p，網路差也順；適合打字、一般操作")),
+            (t!("畫質優先"), t!("原生解析度、高碼率；適合同一個區網、看設計稿或影片")),
+            (t!("靜態畫面"), t!("放歌、看文件、儀表板：字清楚、低幀率，畫面不動時幾乎不佔頻寬")),
         ];
         ui.horizontal_wrapped(|ui| {
             for (i, (n, _)) in presets.iter().enumerate() {
@@ -525,125 +554,141 @@ impl App {
         hint(ui, presets[self.cfg.disp_preset.min(3) as usize].1);
         ui.add_space(6.0);
         egui::Grid::new("dispopt").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("解析度");
-            let res = ["依用途自動", "跟對方螢幕一樣（最清楚）", "1080p", "900p", "720p（最省）"];
+            ui.label(t!("解析度"));
+            let res = [t!("依用途自動"), t!("跟對方螢幕一樣（最清楚）"), "1080p", "900p", t!("720p（最省）")];
             egui::ComboBox::from_id_salt("dres").selected_text(res[self.cfg.disp_res.min(4) as usize]).show_ui(ui, |ui| {
                 for (i, r) in res.iter().enumerate() { ui.selectable_value(&mut self.cfg.disp_res, i as u8, *r); }
             });
             ui.end_row();
-            ui.label("幀率上限");
-            let fl = |f: u32| if f == 0 { "依用途自動".to_string() } else { format!("{f} fps") };
+            ui.label(t!("幀率上限"));
+            let fl = |f: u32| if f == 0 { t!("依用途自動").to_string() } else { format!("{f} fps") };
             egui::ComboBox::from_id_salt("dfps").selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
                 for f in [0u32, 60, 30, 15, 5] { ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)); }
             });
             ui.end_row();
         });
-        hint(ui, "改了會立刻套用，串流會重新連一下。走網際網路建議「自動」或「流暢優先」。");
+        hint(ui, t!("改了會立刻套用，串流會重新連一下。走網際網路建議「自動」或「流暢優先」。"));
         if let Some(s) = self.shared.lock().display_stat.clone() {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(format!("目前：{}", display::pretty_stat(&s))).color(BLUE));
+            ui.label(egui::RichText::new(t!("目前：{}", display::pretty_stat(&s))).color(BLUE));
         }
     }
 
     fn tab_game(&mut self, ui: &mut egui::Ui) {
         let (g, is_master, active) = { let st = self.shared.lock(); (st.game, st.is_master, st.active.clone()) };
+        let hk_game = self.hk(2);
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("遊戲模式").strong());
-                    hint(ui, "游標鎖在一台電腦，送原始相對移動、走最快的通道，FPS 遊戲可用。快捷鍵 Ctrl + Alt(Option) + G");
-                });
+                ui.label(egui::RichText::new(t!("遊戲模式")).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if is_master { if g { "已開啟" } else { "開啟" } } else if g { "已鎖在這台" } else { "鎖在這台" };
+                    let label = if is_master { if g { t!("已開啟") } else { t!("開啟") } } else if g { t!("已鎖在這台") } else { t!("鎖在這台") };
                     let b = egui::Button::selectable(g, egui::RichText::new(label).size(14.0)).min_size(Vec2::new(100.0, 32.0));
                     let can = !is_master || active.is_some() || g;
                     let r = ui.add_enabled(can, b);
-                    if !can { r.on_disabled_hover_text("先把游標移到要玩的那台，或在下面勾選遊戲電腦"); }
+                    if !can { r.on_disabled_hover_text(t!("先把游標移到要玩的那台，或在下面勾選遊戲電腦")); }
                     else if r.clicked() {
                         if is_master { server::set_game_from_ui(!g); }
                         else if client::send_to_master(&Msg::GameMode { on: !g }) { self.shared.lock().game = !g; }
-                        else { self.shared.log("還沒有主控連進來，無法開啟遊戲模式"); }
+                        else { self.shared.log(t!("還沒有主控連進來，無法開啟遊戲模式")); }
                     }
                 });
             });
+            hint(ui, &t!("游標鎖在一台電腦，送原始相對移動、走最快的通道，FPS 遊戲可用。快捷鍵 {}", hk_game));
         });
-        section(ui, "遊戲電腦（游標一進去就自動鎖定）");
+        section(ui, t!("遊戲電腦（游標一進去就自動鎖定）"));
         let names: Vec<String> = { let st = self.shared.lock(); let mut v: Vec<_> = st.peers.keys().filter(|n| **n != st.cfg.name).cloned().collect(); v.sort(); v };
-        if names.is_empty() { hint(ui, "還沒有找到其他電腦"); }
+        if names.is_empty() { hint(ui, t!("還沒有找到其他電腦")); }
         for n in names {
             let mut on = self.cfg.game_peers.contains(&n);
             if ui.checkbox(&mut on, &n).changed() {
                 if on { self.cfg.game_peers.push(n.clone()); self.cfg.display_peers.retain(|g| g != &n); } else { self.cfg.game_peers.retain(|g| g != &n); }
             }
         }
-        section(ui, "效能浮層");
+        section(ui, t!("效能浮層"));
+        let pos = [t!("左上"), t!("右上"), t!("左下"), t!("右下")];
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.cfg.overlay_on, "遊戲模式時顯示");
+            ui.checkbox(&mut self.cfg.overlay_on, t!("遊戲模式時顯示"));
             ui.add_enabled_ui(self.cfg.overlay_on, |ui| {
-                egui::ComboBox::from_id_salt("ovpos").selected_text(["左上", "右上", "左下", "右下"][self.cfg.overlay_pos.min(3) as usize])
-                    .show_ui(ui, |ui| { for (i, n) in ["左上", "右上", "左下", "右下"].iter().enumerate() { ui.selectable_value(&mut self.cfg.overlay_pos, i as u8, *n); } });
+                egui::ComboBox::from_id_salt("ovpos").selected_text(pos[self.cfg.overlay_pos.min(3) as usize])
+                    .show_ui(ui, |ui| { for (i, n) in pos.iter().enumerate() { ui.selectable_value(&mut self.cfg.overlay_pos, i as u8, *n); } });
             });
         });
-        hint(ui, "顯示在遊戲電腦的螢幕上：延遲、輸入頻率、最長間隔、掉包；滑鼠可穿透");
+        hint(ui, t!("顯示在遊戲電腦的螢幕上：延遲、輸入頻率、最長間隔、掉包；滑鼠可穿透"));
     }
 
     fn tab_settings(&mut self, ui: &mut egui::Ui) {
-        section(ui, "基本");
+        section(ui, t!("基本"));
         egui::Grid::new("basic").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-            ui.label("本機名稱");
+            ui.label("Language / 語言");
+            let cur = if self.cfg.lang.is_empty() { t!("自動（跟隨系統）").to_string() }
+                else { i18n::CODES.iter().position(|c| *c == self.cfg.lang).map(|i| i18n::NAMES[i].to_string()).unwrap_or_default() };
+            let before = self.cfg.lang.clone();
+            let open = egui::ComboBox::from_id_salt("lang").selected_text(cur).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cfg.lang, String::new(), t!("自動（跟隨系統）"));
+                for (c, n) in i18n::CODES.iter().zip(i18n::NAMES) { ui.selectable_value(&mut self.cfg.lang, c.to_string(), n); }
+            }).inner.is_some();
+            // 選單裡有「한국어」：第一次打開時補載韓文字型
+            if open && !WANT_KO.swap(true, std::sync::atomic::Ordering::Relaxed) { load_cjk_font(ui.ctx()); }
+            if self.cfg.lang != before { i18n::set(&self.cfg.lang); load_cjk_font(ui.ctx()); }
+            ui.end_row();
+            ui.label(t!("本機名稱"));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.cfg.name).desired_width(180.0));
-                if self.started && ui.small_button("套用（重新啟動）").clicked() {
+                if self.started && ui.small_button(t!("套用（重新啟動）")).clicked() {
                     self.commit();
                     if let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }
                     std::process::exit(0);
                 }
             });
             ui.end_row();
-            ui.label("區網配對碼");
-            ui.add(egui::TextEdit::singleline(&mut self.cfg.pin).password(true).desired_width(180.0).hint_text("留空＝不驗證"));
+            ui.label(t!("區網配對碼"));
+            ui.add(egui::TextEdit::singleline(&mut self.cfg.pin).password(true).desired_width(180.0).hint_text(t!("留空＝不驗證")));
             ui.end_row();
         });
-        hint(ui, "Tailscale 上的電腦一律免驗證；同一個區網的電腦要填相同的配對碼。");
-        section(ui, "啟動與背景");
-        ui.checkbox(&mut self.cfg.autostart, "打開程式就自動連線");
-        ui.checkbox(&mut self.cfg.tray, "關閉視窗時縮到系統托盤，在背景繼續執行");
-        ui.checkbox(&mut self.cfg.start_hidden, "打開時直接在背景執行（不顯示視窗）");
-        section(ui, "剪貼簿與檔案");
-        ui.checkbox(&mut self.cfg.sync_clipboard, "同步剪貼簿（文字與圖片）");
+        hint(ui, t!("Tailscale 上的電腦一律免驗證；同一個區網的電腦要填相同的配對碼。"));
+
+        section(ui, t!("快捷鍵"));
+        self.hotkeys_ui(ui);
+
+        section(ui, t!("啟動與背景"));
+        ui.checkbox(&mut self.cfg.autostart, t!("打開程式就自動連線"));
+        ui.checkbox(&mut self.cfg.tray, t!("關閉視窗時縮到系統托盤，在背景繼續執行"));
+        ui.checkbox(&mut self.cfg.start_hidden, t!("打開時直接在背景執行（不顯示視窗）"));
+        section(ui, t!("剪貼簿與檔案"));
+        ui.checkbox(&mut self.cfg.sync_clipboard, t!("同步剪貼簿（文字與圖片）"));
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.cfg.send_files, "跨電腦傳檔（複製後貼上，或拖著檔案越過邊緣）");
-            if ui.small_button("開啟收件夾").clicked() {
+            ui.checkbox(&mut self.cfg.send_files, t!("跨電腦傳檔（複製後貼上，或拖著檔案越過邊緣）"));
+            if ui.small_button(t!("開啟收件夾")).clicked() {
                 let d = home_dir().join("Downloads").join("KVMesh");
                 let _ = std::fs::create_dir_all(&d);
                 plat::open_folder(&d);
             }
         });
-        section(ui, "修飾鍵對應");
+        section(ui, t!("修飾鍵對應"));
         ui.horizontal(|ui| {
-            if ui.button("Cmd→Alt（預設）").clicked() {
+            if ui.button(t!("Cmd→Alt（預設）")).clicked() {
                 self.cfg.mac_to_win = ModMap { ctrl: Mod::Ctrl, alt: Mod::Meta, meta: Mod::Alt };
                 self.cfg.win_to_mac = ModMap { ctrl: Mod::Ctrl, alt: Mod::Meta, meta: Mod::Alt };
             }
-            if ui.button("Cmd→Ctrl（Mac 習慣）").clicked() {
+            if ui.button(t!("Cmd→Ctrl（Mac 習慣）")).clicked() {
                 self.cfg.mac_to_win = ModMap { ctrl: Mod::Meta, alt: Mod::Alt, meta: Mod::Ctrl };
                 self.cfg.win_to_mac = ModMap { ctrl: Mod::Meta, alt: Mod::Alt, meta: Mod::Ctrl };
             }
-            if ui.button("不轉換").clicked() {
+            if ui.button(t!("不轉換")).clicked() {
                 self.cfg.mac_to_win = ModMap { ctrl: Mod::Ctrl, alt: Mod::Alt, meta: Mod::Meta };
                 self.cfg.win_to_mac = ModMap { ctrl: Mod::Ctrl, alt: Mod::Alt, meta: Mod::Meta };
             }
         });
-        ui.collapsing("逐鍵自訂", |ui| {
+        ui.collapsing(t!("逐鍵自訂"), |ui| {
             ui.columns(2, |cols| {
-                cols[0].label(egui::RichText::new("Mac 鍵盤 → 控制 Windows").strong());
+                cols[0].label(egui::RichText::new(t!("Mac 鍵盤 → 控制 Windows")).strong());
                 egui::Grid::new("m2w").show(&mut cols[0], |ui| {
                     let m = &mut self.cfg.mac_to_win;
                     mod_combo(ui, "m2w_meta", Mod::Meta, "mac", "win", &mut m.meta);
                     mod_combo(ui, "m2w_ctrl", Mod::Ctrl, "mac", "win", &mut m.ctrl);
                     mod_combo(ui, "m2w_alt", Mod::Alt, "mac", "win", &mut m.alt);
                 });
-                cols[1].label(egui::RichText::new("Windows 鍵盤 → 控制 Mac").strong());
+                cols[1].label(egui::RichText::new(t!("Windows 鍵盤 → 控制 Mac")).strong());
                 egui::Grid::new("w2m").show(&mut cols[1], |ui| {
                     let m = &mut self.cfg.win_to_mac;
                     mod_combo(ui, "w2m_ctrl", Mod::Ctrl, "win", "mac", &mut m.ctrl);
@@ -652,22 +697,54 @@ impl App {
                 });
             });
         });
-        section(ui, "快捷鍵");
-        egui::Grid::new("keys").num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-            for (k, d) in [("Ctrl + Alt(Option) + Q", "緊急回到本機"), ("Ctrl + Alt(Option) + M", "讓這台成為主控"), ("Ctrl + Alt(Option) + G", "遊戲模式開關")] {
-                ui.monospace(k); ui.label(d); ui.end_row();
+    }
+
+    /// 快捷鍵設定：按「變更」後直接按下新的組合鍵（由鍵鼠監聽攔截，不會觸發系統功能）
+    fn hotkeys_ui(&mut self, ui: &mut egui::Ui) {
+        // 收下錄好的結果
+        let (recording, got) = { let mut st = self.shared.lock(); (st.recording, st.recorded.take()) };
+        if let Some((i, Some(k))) = got {
+            let names = [t!("緊急回到本機"), t!("讓這台成為主控"), t!("遊戲模式開關")];
+            let need_mod = k.vk != 0 && !(k.ctrl || k.alt || k.shift || k.meta) && !(0x70..=0x87).contains(&k.vk);
+            let clash = (0..3u8).find(|j| *j != i && k.vk != 0 && self.cfg.hotkeys.get(*j) == k);
+            if need_mod { self.hk_msg = Some(t!("要搭配至少一個修飾鍵（Ctrl、Alt、Shift、Cmd/Win），F1–F24 除外").to_string()); }
+            else if let Some(j) = clash { self.hk_msg = Some(t!("{} 已經用在「{}」", k.label(), names[j as usize])); }
+            else { *self.cfg.hotkeys.get_mut(i) = k; self.hk_msg = None; }
+        }
+        if recording.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
+        let names = [t!("緊急回到本機"), t!("讓這台成為主控"), t!("遊戲模式開關")];
+        egui::Grid::new("keys").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
+            for i in 0..3u8 {
+                ui.label(names[i as usize]);
+                if recording == Some(i) {
+                    ui.colored_label(GOLD, t!("請按下新的組合鍵…（Esc 取消、Delete 停用）"));
+                    if ui.small_button(t!("取消")).clicked() { self.shared.lock().recording = None; }
+                } else {
+                    ui.monospace(self.cfg.hotkeys.get(i).label());
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(self.started, egui::Button::new(t!("變更")).small()).on_disabled_hover_text(t!("要先啟動才能錄製")).clicked() {
+                            let mut st = self.shared.lock();
+                            st.recording = Some(i);
+                            st.recorded = None;
+                        }
+                        let def = crate::core::Hotkeys::default().get(i);
+                        if self.cfg.hotkeys.get(i) != def && ui.small_button(t!("還原")).clicked() { *self.cfg.hotkeys.get_mut(i) = def; }
+                    });
+                }
+                ui.end_row();
             }
         });
+        if let Some(m) = &self.hk_msg { ui.colored_label(BAD, m); }
     }
 
     fn tab_log(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.button("複製全部").clicked() {
+            if ui.button(t!("複製全部")).clicked() {
                 let all: Vec<String> = self.shared.lock().log.iter().cloned().collect();
                 ui.ctx().copy_text(all.join("\n"));
             }
-            if ui.button("清除").clicked() { self.shared.lock().log.clear(); }
-            hint(ui, "回報問題時按「複製全部」貼上");
+            if ui.button(t!("清除")).clicked() { self.shared.lock().log.clear(); }
+            hint(ui, t!("回報問題時按「複製全部」貼上"));
         });
         let log: Vec<String> = self.shared.lock().log.iter().rev().take(200).cloned().collect();
         egui::Frame::new().fill(ui.visuals().extreme_bg_color).inner_margin(8.0).corner_radius(8.0).show(ui, |ui| {
@@ -678,23 +755,35 @@ impl App {
     }
 }
 
+static WANT_KO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn load_cjk_font(ctx: &egui::Context) {
-    let cands = [
-        "C:\\Windows\\Fonts\\msjh.ttc", "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\mingliu.ttc",
-        "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc", "/Library/Fonts/Arial Unicode.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    ];
-    let Some(bytes) = cands.iter().find_map(|p| std::fs::read(p).ok()) else { return };
+    // 依目前語言排字型順序：主要字型放最前面，其他 CJK 字型當後援（人名、電腦名稱可能是任何語言）
+    const ZH: &[&str] = &["C:\\Windows\\Fonts\\msjh.ttc", "C:\\Windows\\Fonts\\msyh.ttc", "C:\\Windows\\Fonts\\mingliu.ttc",
+        "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/Library/Fonts/Arial Unicode.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"];
+    const JA: &[&str] = &["C:\\Windows\\Fonts\\YuGothM.ttc", "C:\\Windows\\Fonts\\meiryo.ttc", "C:\\Windows\\Fonts\\msgothic.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W4.ttc", "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc"];
+    const KO: &[&str] = &["C:\\Windows\\Fonts\\malgun.ttf", "C:\\Windows\\Fonts\\gulim.ttc", "/System/Library/Fonts/AppleSDGothicNeo.ttc"];
+    let order: [(&str, &[&str]); 3] = match i18n::current() { 2 => [("ja", JA), ("zh", ZH), ("ko", KO)], 3 => [("ko", KO), ("zh", ZH), ("ja", JA)], _ => [("zh", ZH), ("ko", KO), ("ja", JA)] };
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("cjk".into(), Arc::new(egui::FontData::from_owned(bytes)));
-    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().push("cjk".into());
+    for (name, cands) in order {
+        // 日文字型只在日文介面才載入（中文字型已含假名），省記憶體
+        if name == "ja" && i18n::current() != 2 { continue; }
+        // 韓文字型很大（Mac 上 55 MB）：只有韓文介面或打開語言選單時才載入
+        if name == "ko" && i18n::current() != 3 && !WANT_KO.load(std::sync::atomic::Ordering::Relaxed) { continue; }
+        let Some(bytes) = cands.iter().find_map(|p| std::fs::read(p).ok()) else { continue };
+        fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+        for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push(name.into());
+        }
     }
     ctx.set_fonts(fonts);
 }
 
 /// 單一實例：新開的程式會請舊的退出（換版本時不用手動結束舊版）
+static PREVIEW_TAB: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 fn single_instance() {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -719,12 +808,19 @@ fn single_instance() {
 
 fn main() {
     // 先禮貌地請舊版退出，再把還在的 KVMesh 強制結束，確保連接埠是空的
-    let _ = std::fs::remove_file(config_path().with_extension("log"));
-    single_instance();
-    let killed = plat::kill_other_instances();
+    // --preview：只開介面看樣子（不搶單一實例、不啟動共享），可加 --lang xx、--tab n
+    let preview = std::env::args().any(|a| a == "--preview");
+    if !preview { let _ = std::fs::remove_file(config_path().with_extension("log")); single_instance(); }
+    let killed = if preview { 0 } else { plat::kill_other_instances() };
     plat::init();
     let args: Vec<String> = std::env::args().collect();
     let mut cfg = load_config();
+    if preview {
+        cfg.autostart = false;
+        if let Some(i) = args.iter().position(|a| a == "--lang") { if let Some(l) = args.get(i + 1) { cfg.lang = l.clone(); } }
+        if let Some(i) = args.iter().position(|a| a == "--tab") { PREVIEW_TAB.store(args.get(i + 1).and_then(|t| t.parse().ok()).unwrap_or(0), std::sync::atomic::Ordering::Relaxed); }
+    }
+    i18n::set(&cfg.lang);
     // 測試用參數：--start 直接啟動、--master 啟動後當主控、--name X 指定名稱
     if args.iter().any(|a| a == "--start") { cfg.autostart = true; }
     if let Some(i) = args.iter().position(|a| a == "--name") { if let Some(n) = args.get(i + 1) { cfg.name = n.clone(); } }
@@ -732,7 +828,8 @@ fn main() {
     if args.iter().any(|a| a == "--test-injected") { plat::ACCEPT_INJECTED.store(true, std::sync::atomic::Ordering::SeqCst); }
     let want_master = args.iter().any(|a| a == "--master");
     let shared = Shared::new(cfg);
-    if killed > 0 { shared.log(format!("已結束 {killed} 個舊的 KVMesh")); }
+    if preview { shared.lock().is_master = true; } // 預覽時當作主控，才看得到主控標識
+    if killed > 0 { shared.log(t!("已結束 {} 個舊的 KVMesh", killed)); }
     if want_master {
         let sh = shared.clone();
         std::thread::spawn(move || {

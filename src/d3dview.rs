@@ -42,7 +42,7 @@ pub fn start(rx: Arc<Rx>, shared: Shared) -> Option<SyncSender<Packet>> {
     });
     match ok_rx.recv() {
         Ok(Ok(())) => Some(tx),
-        Ok(Err(e)) => { shared.log(format!("顯示卡解碼無法使用（{e}），改用軟體解碼")); None }
+        Ok(Err(e)) => { shared.log(t!("顯示卡解碼無法使用（{}），改用軟體解碼", e)); None }
         Err(_) => None,
     }
 }
@@ -179,7 +179,7 @@ impl Viewer {
     }
 
     fn run(&mut self, prx: Receiver<Packet>, rx: Arc<Rx>, shared: Shared) {
-        shared.log("延伸螢幕：使用顯示卡解碼（D3D11），畫面不經 CPU");
+        shared.log(t!("延伸螢幕：使用顯示卡解碼（D3D11），畫面不經 CPU"));
         rx.native.store(true, Ordering::SeqCst);
         let (mut n, mut dsum, mut psum, mut win) = (0u32, 0f32, 0f32, Instant::now());
         loop {
@@ -190,7 +190,7 @@ impl Viewer {
                     // 2 秒沒畫面：關掉視窗
                     if self.hwnd.is_some() && rx.alive.lock().unwrap().map_or(true, |t| t.elapsed() > Duration::from_secs(3)) {
                         unsafe { self.close_window(); }
-                        shared.log("延伸螢幕：串流停止，關閉顯示");
+                        shared.log(t!("延伸螢幕：串流停止，關閉顯示"));
                     }
                     continue;
                 }
@@ -224,8 +224,8 @@ impl Viewer {
             rx.shown(latest.id, latest.ts);
             if win.elapsed() >= Duration::from_secs(5) {
                 let secs = win.elapsed().as_secs_f32();
-                shared.log(format!("延伸螢幕顯示（顯示卡）：{:.0} fps，解碼 {:.1} ms，畫面送出 {:.1} ms", n as f32 / secs,
-                    if n > 0 { dsum / n as f32 } else { 0.0 }, if n > 0 { psum / n as f32 } else { 0.0 }));
+                shared.log(t!("延伸螢幕顯示（顯示卡）：{} fps，解碼 {} ms，畫面送出 {} ms", format!("{:.0}", n as f32 / secs),
+                    format!("{:.1}", if n > 0 { dsum / n as f32 } else { 0.0 }), format!("{:.1}", if n > 0 { psum / n as f32 } else { 0.0 })));
                 *rx.stat.lock().unwrap() = ((n as f32 / secs) as u32, if n > 0 { dsum / n as f32 } else { 0.0 });
                 n = 0; dsum = 0.0; psum = 0.0; win = Instant::now();
             }
@@ -321,7 +321,7 @@ impl Viewer {
             let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, lpszClassName: cls, ..Default::default() };
             RegisterClassW(&wc);
             let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, w!("KVMesh 延伸螢幕"),
+            let hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls, w!("KVMesh Display"),
                 WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, None, None, Some(inst), None)?;
             let factory: IDXGIFactory2 = CreateDXGIFactory1()?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {

@@ -22,8 +22,8 @@ pub fn send_to_master(m: &Msg) -> bool {
 type Inj = Arc<Mutex<plat::Injector>>;
 
 pub fn start(shared: Shared) -> Result<(), String> {
-    let l = TcpListener::bind(("0.0.0.0", CTRL_PORT)).map_err(|e| format!("控制埠 {CTRL_PORT} 綁定失敗：{e}"))?;
-    let u = UdpSocket::bind(("0.0.0.0", CTRL_PORT)).map_err(|e| format!("UDP {CTRL_PORT} 綁定失敗：{e}"))?;
+    let l = TcpListener::bind(("0.0.0.0", CTRL_PORT)).map_err(|e| t!("控制埠 {} 綁定失敗：{}", CTRL_PORT, e))?;
+    let u = UdpSocket::bind(("0.0.0.0", CTRL_PORT)).map_err(|e| t!("UDP {} 綁定失敗：{}", CTRL_PORT, e))?;
     crate::plat::no_inherit(&l); crate::plat::no_inherit(&u);
     let inj: Inj = Arc::new(Mutex::new(plat::Injector::new()));
 
@@ -74,7 +74,7 @@ pub fn start(shared: Shared) -> Result<(), String> {
             let inj = inj.clone();
             spawn(move || {
                 let ip = s.peer_addr().map(|a| a.ip()).unwrap_or(IpAddr::from([0, 0, 0, 0]));
-                if let Err(e) = handle(&sh, s, &inj, ip) { sh.log(format!("主控端 {ip} 連線結束：{e}")); }
+                if let Err(e) = handle(&sh, s, &inj, ip) { sh.log(t!("主控端 {} 連線結束：{}", ip, e)); }
                 {
                     let mut st = sh.lock();
                     if st.links.get("主控") == Some(&ip) { st.links.remove("主控"); }
@@ -115,7 +115,7 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
             Msg::Auth { mac } if mac == hmac_hex(&pin, &n) => {}
             _ => {
                 let _ = send_msg(&mut s, &Msg::Deny);
-                shared.log(format!("拒絕 {ip}：配對碼不符"));
+                shared.log(t!("拒絕 {}：配對碼不符", ip));
                 return Ok(());
             }
         }
@@ -132,7 +132,7 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
         for p in st.peers.values_mut() { p.connected = p.ip == ips || p.role == "server"; }
     }
     send_msg(&mut s, &Msg::Session { token })?;
-    shared.log(format!("主控端已連入：{ip}{}", if trusted { "（Tailscale／信任）" } else { "（已驗證配對碼）" }));
+    shared.log(t!("主控端已連入：{}{}", ip, if trusted { t!("（Tailscale／信任）") } else { t!("（已驗證配對碼）") }));
     *MASTER.lock().unwrap() = s.try_clone().ok();
     let wr = Arc::new(Mutex::new(s));
     loop {

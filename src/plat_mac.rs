@@ -141,7 +141,7 @@ pub fn capture_ready() -> Result<(), String> {
         let _ = std::process::Command::new("open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
     }
-    Err("需要「輔助使用」權限：請在 系統設定 → 隱私權與安全性 → 輔助使用 勾選 KVMesh（勾選後會自動啟動，不用重開）。\n每次換新版本都要重新勾選一次".into())
+    Err(t!("需要「輔助使用」權限：請在 系統設定 → 隱私權與安全性 → 輔助使用 勾選 KVMesh（勾選後會自動啟動，不用重開）。\n每次換新版本都要重新勾選一次").into())
 }
 
 pub fn start_capture(cb: Cb) -> Result<(), String> {
@@ -161,7 +161,7 @@ pub fn start_capture(cb: Cb) -> Result<(), String> {
     });
     match rx.recv() {
         Ok(true) => Ok(()),
-        _ => Err("無法建立事件監聽：請在 系統設定 → 隱私權與安全性 → 輔助使用 與 輸入監控 允許 KVMesh".into()),
+        _ => Err(t!("無法建立事件監聽：請在 系統設定 → 隱私權與安全性 → 輔助使用 與 輸入監控 允許 KVMesh").into()),
     }
 }
 
