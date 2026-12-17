@@ -27,6 +27,8 @@ struct Engine {
     seq: u32,
     /// 這台目前是不是主控（不是的話只看搶主控快捷鍵，其他事件放行）
     enabled: bool,
+    /// 延伸螢幕串流（每台一個）
+    streams: HashMap<String, crate::display::Streamer>,
 }
 
 type E = Arc<Mutex<Engine>>;
@@ -54,6 +56,7 @@ pub fn set_game_from_ui(on: bool) {
 }
 
 /// 成為主控（按鈕或 Ctrl+Alt+M）
+pub fn go_home() { if let Some(e) = ENGINE.get() { let mut e = e.lock().unwrap(); if e.active.is_some() { e.set_game(false); let (w, h) = e.size; e.go_local(w / 2, h / 2); } } }
 pub fn become_master() { if let Some(e) = ENGINE.get() { e.lock().unwrap().become_master(); } }
 
 /// 啟動後若上次是主控、且 3 秒內沒看到別的主控，就自動接回
@@ -99,7 +102,7 @@ pub fn init(shared: Shared) -> Result<(), String> {
     let eng: E = Arc::new(Mutex::new(Engine {
         shared: shared.clone(), me, size: plat::screen_size(), clients: HashMap::new(), connecting: HashSet::new(),
         active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), last_switch: Instant::now(),
-        udp: udp.try_clone().unwrap(), seq: 0, enabled: false,
+        udp: udp.try_clone().unwrap(), seq: 0, enabled: false, streams: HashMap::new(),
     }));
     let _ = ENGINE.set(eng.clone());
     let e2 = eng.clone();
@@ -139,6 +142,7 @@ pub fn init(shared: Shared) -> Result<(), String> {
                 e.shared.log(format!("{a} 沒有回應，已回到本機"));
             }
         }
+        e.sync_streams();
         drop(e);
         e6.lock().unwrap().shared.repaint();
     });
@@ -275,11 +279,40 @@ impl Engine {
         let p = st.cfg.layout.get(from)?;
         let want = (p.0 + d.0, p.1 + d.1);
         st.cfg.layout.iter()
-            .find(|(n, pos)| **pos == want && (**n == self.me || self.clients.contains_key(*n)))
+            .find(|(n, pos)| **pos == want && (**n == self.me || (self.clients.contains_key(*n) && !st.cfg.display_peers.contains(*n))))
             .map(|(n, _)| n.clone())
     }
 
     fn game(&self) -> bool { self.shared.lock().game }
+
+    /// 延伸螢幕：是主控、對方已連線、設為延伸螢幕 → 串流；否則停止
+    fn sync_streams(&mut self) {
+        let (want, layout, cfg) = { let st = self.shared.lock(); (st.cfg.display_peers.clone(), st.cfg.layout.clone(), st.cfg.clone()) };
+        // 畫質設定改了：重開串流
+        let clients = &self.clients;
+        self.streams.retain(|n, s| clients.get(n).map_or(false, |c| crate::display::stream_args(&cfg, c.w, c.h) == s.sig));
+        let me = self.me.clone();
+        self.streams.retain(|n, _| want.contains(n));
+        if !self.enabled { self.streams.clear(); return; }
+        self.streams.retain(|n, _| self.clients.contains_key(n));
+        for n in want {
+            if self.streams.contains_key(&n) { continue; }
+            let Some(c) = self.clients.get(&n) else { continue };
+            let side = match (layout.get(&me), layout.get(&n)) {
+                (Some(a), Some(b)) if b.0 < a.0 => "left",
+                (Some(a), Some(b)) if b.1 < a.1 && b.0 == a.0 => "top",
+                (Some(a), Some(b)) if b.1 > a.1 && b.0 == a.0 => "bottom",
+                _ => "right",
+            };
+            let extra = crate::display::stream_args(&cfg, c.w, c.h);
+            if let Some(s) = crate::display::start_stream(&self.shared, &n, c.ip, c.w, c.h, side, &extra) {
+                self.streams.insert(n, s);
+            } else {
+                // 啟動不了就不要每秒重試洗版
+                self.shared.lock().cfg.display_peers.retain(|p| p != &n);
+            }
+        }
+    }
 
     fn become_master(&mut self) {
         if self.enabled { return; }

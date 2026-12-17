@@ -1,6 +1,6 @@
 [package]
 name = "kvmesh"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -11,6 +11,7 @@ arboard = { version = "3", default-features = false, features = ["image-data"] }
 png = "0.18"
 sha2 = "0.11"
 tray-icon = "0.21"
+openh264 = "0.9"
 
 [profile.release]
 opt-level = 3
@@ -18,3 +19,6 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.61", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D_Fxc", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }

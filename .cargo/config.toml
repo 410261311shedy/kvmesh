@@ -1,0 +1,11 @@
+# Windows 版做成單一 exe，不依賴額外的 DLL
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.x86_64-pc-windows-gnu]
+# 從 Mac/Linux 用 mingw 交叉編譯時，若找不到靜態 libstdc++，
+# 請用 RUSTFLAGS 補上 mingw 的 lib 目錄（-L <路徑>）
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CXXSTDLIB_x86_64_pc_windows_gnu = "static=stdc++"

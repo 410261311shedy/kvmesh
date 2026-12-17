@@ -95,6 +95,14 @@ pub struct Config {
     pub tray: bool,
     /// 開啟時不顯示視窗
     pub start_hidden: bool,
+    /// 當作延伸螢幕的電腦（Mac 主控串流畫面過去）
+    pub display_peers: Vec<String>,
+    /// 延伸螢幕畫質：0 自動（依網路）1 流暢優先 2 畫質優先 3 靜態畫面（放歌、看文件，省流量）
+    pub disp_preset: u8,
+    /// 編碼解析度：0 依畫質自動 1 跟對方螢幕 2 1080p 3 900p 4 720p
+    pub disp_res: u8,
+    /// 幀率上限：0＝依畫質
+    pub disp_fps: u32,
 }
 
 impl Default for Config {
@@ -119,6 +127,10 @@ impl Default for Config {
             overlay_pos: 1,
             tray: true,
             start_hidden: false,
+            display_peers: vec![],
+            disp_preset: 0,
+            disp_res: 0,
+            disp_fps: 0,
         }
     }
 }
@@ -151,7 +163,11 @@ pub fn home_dir() -> PathBuf {
 }
 
 pub fn load_config() -> Config {
-    std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let mut c: Config = std::fs::read_to_string(config_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    // 延伸螢幕和遊戲電腦不能同時成立：延伸螢幕優先
+    let d = c.display_peers.clone();
+    c.game_peers.retain(|g| !d.contains(g));
+    c
 }
 pub fn save_config(c: &Config) {
     let _ = std::fs::write(config_path(), serde_json::to_string_pretty(c).unwrap());
@@ -281,6 +297,8 @@ pub struct State {
     pub game: bool,
     /// 遊戲模式效能數據（遊戲電腦這端量）
     pub perf: Perf,
+    /// 延伸螢幕串流統計（主控端）
+    pub display_stat: Option<String>,
     /// 目前這台是不是主控
     pub is_master: bool,
     /// 成為主控的時間（毫秒），較新的勝出
@@ -301,7 +319,7 @@ impl Shared {
     pub fn new(cfg: Config) -> Self {
         Shared(Arc::new(Mutex::new(State {
             cfg, log: VecDeque::new(), peers: HashMap::new(), ts_ips: HashSet::new(),
-            running: false, active: None, game: false, perf: Perf::default(), is_master: false, epoch: 0, max_epoch: 0, layout_rev: 0, links: HashMap::new(), repaint: None,
+            running: false, active: None, game: false, perf: Perf::default(), display_stat: None, is_master: false, epoch: 0, max_epoch: 0, layout_rev: 0, links: HashMap::new(), repaint: None,
         })))
     }
     pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {

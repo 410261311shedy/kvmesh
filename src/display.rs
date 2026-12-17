@@ -1,0 +1,259 @@
+// 延伸螢幕：
+//   主控（Mac）：啟動 kvmesh-display，建虛擬螢幕並把畫面串流到被控端
+//   被控端：在 UDP 24804 收串流、解碼，全螢幕顯示；回報顯示時間讓主控量延遲
+// 封包格式見 display/main.swift
+use crate::core::Shared;
+use std::collections::HashMap;
+use std::net::{SocketAddr, UdpSocket};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::spawn;
+use std::time::{Duration, Instant};
+
+pub const PORT: u16 = 24804;
+
+// ---------------- 被控端 ----------------
+
+pub struct Frame {
+    pub w: usize,
+    pub h: usize,
+    /// 已轉成 RGBA 的像素，直接交給 egui，不再複製
+    pub px: Vec<eframe::egui::Color32>,
+    pub id: u32,
+    pub ts: u64,
+}
+
+pub struct Rx {
+    pub frame: Mutex<Option<Frame>>,
+    pub last: Mutex<Option<Instant>>,
+    /// 最後收到任何串流封包（含每秒的 Ping）的時間：畫面靜止時用它判斷串流還在
+    pub alive: Mutex<Option<Instant>>,
+    sock: UdpSocket,
+    from: Mutex<Option<SocketAddr>>,
+    /// 每秒顯示的畫格數、解碼時間
+    pub stat: Mutex<(u32, f32)>,
+    /// 用顯示卡路徑自己開視窗顯示（介面那邊就不用畫）
+    pub native: std::sync::atomic::AtomicBool,
+}
+
+static RX: std::sync::OnceLock<Arc<Rx>> = std::sync::OnceLock::new();
+
+pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
+
+/// 有串流進來（2 秒內有畫面）
+pub fn receiving() -> bool {
+    rx().map_or(false, |r| r.last.lock().unwrap().is_some() && r.alive.lock().unwrap().map_or(false, |t| t.elapsed() < Duration::from_secs(3)))
+}
+
+fn header(ty: u8, frame: u32, ts: u64) -> [u8; 20] {
+    let mut p = [0u8; 20];
+    p[0] = b'K'; p[1] = b'V'; p[2] = ty;
+    p[4..8].copy_from_slice(&frame.to_le_bytes());
+    p[12..20].copy_from_slice(&ts.to_le_bytes());
+    p
+}
+
+impl Rx {
+    /// 畫面真的畫上去之後呼叫：回報給主控量延遲
+    pub fn shown(&self, id: u32, ts: u64) {
+        if let Some(a) = *self.from.lock().unwrap() { let _ = self.sock.send_to(&header(2, id, ts), a); }
+    }
+}
+
+pub fn start_receiver(shared: Shared) {
+    let sock = match UdpSocket::bind(("0.0.0.0", PORT)) {
+        Ok(s) => s,
+        Err(e) => { shared.log(format!("延伸螢幕埠 {PORT} 無法使用：{e}")); return; }
+    };
+    crate::plat::no_inherit(&sock);
+    let rx = Arc::new(Rx {
+        frame: Mutex::new(None), last: Mutex::new(None), alive: Mutex::new(None),
+        sock: sock.try_clone().unwrap(), from: Mutex::new(None), stat: Mutex::new((0, 0.0)), native: std::sync::atomic::AtomicBool::new(false),
+    });
+    let _ = RX.set(rx.clone());
+    spawn(move || {
+        crate::plat::boost_thread();
+        #[cfg(windows)]
+        let viewer = crate::d3dview::start(rx.clone(), shared.clone());
+        let Some(mut dec) = Dec::new(&shared) else { return };
+        let mut buf = vec![0u8; 2048];
+        // 正在組的畫格：片段
+        let mut cur: u32 = 0;
+        let mut parts: HashMap<u16, Vec<u8>> = HashMap::new();
+        let (mut cnt, mut key, mut ts) = (0u16, false, 0u64);
+        let mut need_key = true;
+        let mut last_req = Instant::now() - Duration::from_secs(1);
+        let mut started = false;
+        let (mut nshown, mut dsum, mut win) = (0u32, 0f32, Instant::now());
+        let mut px: Vec<eframe::egui::Color32> = Vec::new();
+        loop {
+            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+            if n < 20 || &buf[..2] != b"KV" { continue; }
+            *rx.from.lock().unwrap() = Some(from);
+            let gap = rx.alive.lock().unwrap().map_or(Duration::MAX, |t| t.elapsed());
+            *rx.alive.lock().unwrap() = Some(Instant::now());
+            let ty = buf[2];
+            let frame = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+            let idx = u16::from_le_bytes(buf[8..10].try_into().unwrap());
+            let c = u16::from_le_bytes(buf[10..12].try_into().unwrap());
+            let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
+            if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
+            if ty != 1 { continue; }
+            if !started { started = true; shared.log(format!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
+            if frame != cur {
+                if !parts.is_empty() && frame > cur { need_key = true; } // 上一格沒收齊：畫面壞了，要關鍵畫格
+                // 舊的封包就丟；但主控重開串流時編號會從頭算：關鍵畫格或停了一秒以上就當新串流
+                let restart = buf[3] & 1 != 0 || gap > Duration::from_secs(1);
+                if frame < cur && cur - frame < 1000 && !restart { continue; }
+                cur = frame; parts.clear(); cnt = c; key = buf[3] & 1 != 0; ts = t;
+            }
+            parts.insert(idx, buf[20..n].to_vec());
+            if parts.len() < cnt as usize { continue; }
+            // 收齊一格
+            let mut data = Vec::with_capacity(parts.values().map(|v| v.len()).sum());
+            for i in 0..cnt { if let Some(p) = parts.get(&i) { data.extend_from_slice(p); } }
+            parts.clear();
+            if need_key && !key {
+                if last_req.elapsed() > Duration::from_millis(150) { let _ = sock.send_to(&header(3, 0, 0), from); last_req = Instant::now(); }
+                continue;
+            }
+            need_key = false;
+            #[cfg(windows)]
+            if let Some(v) = &viewer {
+                if crate::d3dview::NEED_KEY.swap(false, std::sync::atomic::Ordering::SeqCst) { need_key = true; }
+                *rx.last.lock().unwrap() = Some(Instant::now());
+                // 顯示執行緒忙不過來時丟掉會讓畫面壞掉，所以改要關鍵畫格
+                if v.try_send(crate::d3dview::Packet { data, id: frame, ts }).is_err() { need_key = true; }
+                continue;
+            }
+            let t0 = Instant::now();
+            match dec.decode(&data, &mut px) {
+                Ok(Some((w, h))) => {
+                    dsum += t0.elapsed().as_secs_f32() * 1000.0;
+                    nshown += 1;
+                    // 交給畫面：舊的那張若還沒畫，就直接換掉（只顯示最新的，不排隊）
+                    let mut f = rx.frame.lock().unwrap();
+                    let old = f.replace(Frame { w, h, px: std::mem::take(&mut px), id: frame, ts });
+                    drop(f);
+                    if let Some(o) = old { if o.px.len() == w * h { px = o.px; } }
+                    *rx.last.lock().unwrap() = Some(Instant::now());
+                    shared.repaint();
+                }
+                Ok(None) => {}
+                Err(_) => { need_key = true; }
+            }
+            if win.elapsed() >= Duration::from_secs(1) {
+                *rx.stat.lock().unwrap() = (nshown, if nshown > 0 { dsum / nshown as f32 } else { 0.0 });
+                nshown = 0; dsum = 0.0; win = Instant::now();
+            }
+        }
+    });
+}
+
+/// 解碼器：Windows 用系統內建（Media Foundation，快），其他或失敗時用 openh264
+enum Dec {
+    #[cfg(windows)]
+    Mf(crate::mfdec::MfDecoder),
+    Oh(openh264::decoder::Decoder),
+}
+
+impl Dec {
+    fn new(shared: &Shared) -> Option<Dec> {
+        #[cfg(windows)]
+        match crate::mfdec::MfDecoder::new() {
+            Ok(d) => { shared.log("延伸螢幕：使用 Windows 內建 H.264 解碼器"); return Some(Dec::Mf(d)); }
+            Err(e) => shared.log(format!("Windows 內建解碼器無法使用（{e}），改用軟體解碼")),
+        }
+        match openh264::decoder::Decoder::new() {
+            Ok(d) => Some(Dec::Oh(d)),
+            Err(e) => { shared.log(format!("無法建立 H.264 解碼器：{e}")); None }
+        }
+    }
+
+    fn decode(&mut self, data: &[u8], px: &mut Vec<eframe::egui::Color32>) -> Result<Option<(usize, usize)>, ()> {
+        match self {
+            #[cfg(windows)]
+            Dec::Mf(d) => d.decode(data, px).map_err(|_| ()),
+            Dec::Oh(d) => match d.decode(data) {
+                Ok(Some(yuv)) => {
+                    use openh264::formats::YUVSource;
+                    let (w, h) = yuv.dimensions();
+                    px.resize(w * h, eframe::egui::Color32::BLACK);
+                    // Color32 就是 4 個位元組的 RGBA，解碼直接寫進去
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, px.len() * 4) };
+                    yuv.write_rgba8(bytes);
+                    Ok(Some((w, h)))
+                }
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            },
+        }
+    }
+}
+
+// ---------------- 主控（Mac） ----------------
+
+pub struct Streamer { child: Child, pub sig: Vec<String> }
+
+impl Drop for Streamer {
+    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+}
+
+/// 開始把虛擬螢幕串流給 peer；side 是虛擬螢幕放在主螢幕的哪一邊
+/// 依設定算出串流參數（解析度上限、幀率、碼率、靜止時重送間隔）
+pub fn stream_args(cfg: &crate::core::Config, w: i32, h: i32) -> Vec<String> {
+    let native = (w as i64 * h as i64).max(1) as u64;
+    // (幀率, 起始碼率, 最高碼率, 自動解析度像素數, 靜止重送 ms)
+    let (fps, start, max, auto_px, idle) = match cfg.disp_preset {
+        1 => (60, 4, 10, 1280 * 720, 200),          // 流暢優先：解析度低一點，網路差也順
+        2 => (60, 10, 40, native, 200),              // 畫質優先：原生解析度、高碼率
+        3 => (15, 3, 6, native, 1000),               // 靜態畫面：原生解析度、低幀率、省流量
+        _ => (60, 6, 20, 1600 * 900, 200),           // 自動：依網路升降
+    };
+    let px = match cfg.disp_res { 1 => native, 2 => 1920 * 1080, 3 => 1600 * 900, 4 => 1280 * 720, _ => auto_px }.min(native);
+    let fps = if cfg.disp_fps == 0 { fps } else { cfg.disp_fps.clamp(5, 60) };
+    vec!["--fps".into(), fps.to_string(), "--start".into(), start.to_string(), "--mbps".into(), max.to_string(),
+         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string()]
+}
+
+/// 把串流統計轉成好讀的一句話
+pub fn pretty_stat(s: &str) -> String {
+    let get = |k: &str| s.split_whitespace().find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap_or("").to_string();
+    let (fps, mbps, lat, rtt, loss, res) = (get("fps"), get("mbps"), get("latency"), get("rtt"), get("loss"), get("res"));
+    let rtt_v: f32 = rtt.parse().unwrap_or(0.0);
+    let loss_v: u32 = loss.parse().unwrap_or(0);
+    let net = if loss_v > 0 || rtt_v > 120.0 { "網路不穩" } else if rtt_v > 40.0 { "網路普通" } else { "網路良好" };
+    let lat = if lat.starts_with('-') { "—".into() } else { format!("{lat} ms") };
+    format!("{fps} fps · {mbps} Mbps · 延遲 {lat} · {} · {net}", res.replace('x', "×"))
+}
+
+pub fn start_stream(shared: &Shared, peer: &str, ip: std::net::IpAddr, w: i32, h: i32, side: &str, extra: &[String]) -> Option<Streamer> {
+    let exe = std::env::current_exe().ok()?.with_file_name("kvmesh-display");
+    if !exe.exists() { shared.log("找不到 kvmesh-display（延伸螢幕只支援 Mac 主控）"); return None; }
+    let mut child = Command::new(&exe)
+        .args(["--to", &ip.to_string(), "--w", &w.to_string(), "--h", &h.to_string(), "--side", side]).args(extra)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|e| shared.log(format!("無法啟動延伸螢幕：{e}"))).ok()?;
+    let out = child.stdout.take()?;
+    let sh = shared.clone();
+    let name = peer.to_string();
+    spawn(move || {
+        use std::io::BufRead;
+        let mut n = 0u32;
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(s) = line.strip_prefix("STAT ") {
+                sh.lock().display_stat = Some(s.to_string());
+                n += 1;
+                if n % 10 == 1 { sh.log(format!("延伸螢幕 {name}：{s}")); }
+                sh.repaint();
+            } else if let Some(e) = line.strip_prefix("ERR ") {
+                sh.log(format!("延伸螢幕錯誤：{e}"));
+            } else if line.starts_with("READY") {
+                sh.log(format!("延伸螢幕 {name}：已開始串流（{w}×{h}）。在「系統設定 → 顯示器」可調整位置"));
+            }
+        }
+        sh.lock().display_stat = None;
+        sh.repaint();
+    });
+    Some(Streamer { child, sig: extra.to_vec() })
+}
