@@ -514,7 +514,9 @@ impl Engine {
     fn cast_follow(&mut self, old: Option<String>, new: Option<String>) {
         let args = {
             let st = self.shared.lock();
-            crate::display::stream_args(&st.cfg, self.size.0, self.size.1)
+            // 解析度上限照本機螢幕的實際像素（Retina 是點的 2 倍）
+            let k = crate::plat::screen_scale();
+            crate::display::stream_args(&st.cfg, (self.size.0 as f64 * k) as i32, (self.size.1 as f64 * k) as i32)
         };
         // 告訴對方本機螢幕大小，讓它切成一樣的比例（全螢幕不留黑邊）
         let mut args = args;

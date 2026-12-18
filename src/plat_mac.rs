@@ -31,6 +31,9 @@ extern "C" {
     fn CGDisplayShowCursor(d: u32) -> i32;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(d: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(d: u32) -> *mut std::ffi::c_void;
+    fn CGDisplayModeGetPixelWidth(m: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeRelease(m: *mut std::ffi::c_void);
     fn CGEventSourceButtonState(state: i32, b: u32) -> bool;
     fn AXIsProcessTrusted() -> bool;
     fn CGSetLocalEventsSuppressionInterval(s: f64) -> i32;
@@ -179,6 +182,19 @@ pub fn cursor() -> (i32, i32) {
 pub fn screen_size() -> (i32, i32) {
     let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
     (r.s.w as i32, r.s.h as i32)
+}
+
+/// 主螢幕實際像素是點的幾倍（Retina 通常是 2）：串流解析度要照像素算，字才清楚
+pub fn screen_scale() -> f64 {
+    unsafe {
+        let d = CGMainDisplayID();
+        let m = CGDisplayCopyDisplayMode(d);
+        if m.is_null() { return 1.0; }
+        let px = CGDisplayModeGetPixelWidth(m) as f64;
+        CGDisplayModeRelease(m);
+        let w = CGDisplayBounds(d).s.w;
+        if w > 0.0 { (px / w).max(1.0) } else { 1.0 }
+    }
 }
 
 /// 螢幕清單：Mac 目前只回報主螢幕（多螢幕之後再做）

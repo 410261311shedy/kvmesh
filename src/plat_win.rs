@@ -208,6 +208,9 @@ pub fn start_capture(cb: Cb) -> Result<(), String> {
     if rx.recv().unwrap_or(false) { Ok(()) } else { Err(t!("無法安裝鍵鼠 Hook").into()) }
 }
 
+/// 實際像素是點的幾倍：Windows 這裡回報的就是像素
+pub fn screen_scale() -> f64 { 1.0 }
+
 pub fn screen_size() -> (i32, i32) { unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) } }
 
 #[repr(C)] struct RECTI { l: i32, t: i32, r: i32, b: i32 }

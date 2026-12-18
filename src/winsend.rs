@@ -630,6 +630,8 @@ impl Fit {
                 let k = format!("{}x{}", w, h);
                 if !seen.contains(&k) { seen.push(k); }
                 if h == 0.0 || (w >= h) != landscape || m.dmBitsPerPel != cur.dmBitsPerPel || h < 600.0 { continue; }
+                // 不為了比例犧牲解析度：像素比現在少太多（例如 4K 換成 1920×1200）寧可留黑邊
+                if w * h < cw * ch * 0.7 { continue; }
                 let d = (w / h - want).abs();
                 // 同解析度取更新率最高的（螢幕只更新 30 次，串流就不可能超過 30 張）
                 let hz = m.dmDisplayFrequency as f64;
