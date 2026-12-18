@@ -411,6 +411,11 @@ impl GpuConv {
             let cout = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
             vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &cin);
             vctx.VideoProcessorSetOutputColorSpace(&vp, &cout);
+            // 新版介面再明確指定一次：AMD 驅動會忽略上面舊的設定，自己對高畫質改用 BT.709，Mac 照 BT.601 解就偏色
+            if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
+                v1.VideoProcessorSetStreamColorSpace1(&vp, 0, windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                v1.VideoProcessorSetOutputColorSpace1(&vp, windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+            }
             vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             let sr = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
             let dr = RECT { left: 0, top: 0, right: ow as i32, bottom: oh as i32 };
