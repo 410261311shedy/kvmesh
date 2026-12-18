@@ -20,6 +20,7 @@ struct CbRecord { cb: OutputCb, refcon: Ref }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFAllocatorNull: Ref;
+    static kCFBooleanTrue: Ref;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
     fn CFDictionaryCreate(a: Ref, k: *const Ref, v: *const Ref, n: isize, kc: *const c_void, vc: *const c_void) -> Ref;
@@ -46,6 +47,8 @@ extern "C" {
 extern "C" {
     fn CMVideoFormatDescriptionCreateFromH264ParameterSets(a: Ref, n: usize, p: *const *const u8, s: *const usize, nal_len: i32, out: *mut Ref) -> OSStatus;
     fn CMFormatDescriptionGetExtensions(f: Ref) -> Ref;
+    fn CMFormatDescriptionGetExtension(f: Ref, k: Ref) -> Ref;
+    static kCMFormatDescriptionExtension_FullRangeVideo: Ref;
     fn CMFormatDescriptionGetMediaSubType(f: Ref) -> u32;
     fn CMVideoFormatDescriptionGetDimensions(f: Ref) -> Dims;
     fn CMVideoFormatDescriptionCreate(a: Ref, codec: u32, w: i32, h: i32, ext: Ref, out: *mut Ref) -> OSStatus;
@@ -65,7 +68,7 @@ const FMT_BGRA: u32 = 0x4247_5241; // 'BGRA'
 const FMT_RGBA: u32 = 0x5247_4241; // 'RGBA'：直接就是畫面要的順序，不用換色序
 
 /// 解碼回呼寫到這裡
-struct Out { px: *mut Vec<eframe::egui::Color32>, w: usize, h: usize, ok: bool, rgba: bool, nv12: bool }
+struct Out { px: *mut Vec<eframe::egui::Color32>, w: usize, h: usize, ok: bool, rgba: bool, nv12: bool, full: bool }
 
 /// 解碼後複製像素累計花的微秒（量測用）
 pub static COPY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -160,10 +163,12 @@ impl VtDecoder {
     /// 輸出 RGBA（測試比對畫面用）
     pub fn new_rgb() -> VtDecoder { Self::with(false) }
     fn with(nv12: bool) -> VtDecoder {
-        VtDecoder { no_rgba: false, session: std::ptr::null_mut(), fmt: std::ptr::null_mut(), sps: vec![], pps: vec![], out: Box::new(Out { px: std::ptr::null_mut(), w: 0, h: 0, ok: false, rgba: !nv12, nv12 }), avcc: Vec::new() }
+        VtDecoder { no_rgba: false, session: std::ptr::null_mut(), fmt: std::ptr::null_mut(), sps: vec![], pps: vec![], out: Box::new(Out { px: std::ptr::null_mut(), w: 0, h: 0, ok: false, rgba: !nv12, nv12, full: false }), avcc: Vec::new() }
     }
     /// 輸出的是不是 NV12（不是 RGBA）
     pub fn is_nv12(&self) -> bool { self.out.nv12 }
+    /// NV12 是完整範圍（0～255）還是影像範圍（16～235）：照串流裡的標記
+    pub fn is_full(&self) -> bool { self.out.full }
 
     fn reset(&mut self) {
         unsafe {
@@ -191,6 +196,13 @@ impl VtDecoder {
             let sz = [self.sps.len(), self.pps.len()];
             let st = CMVideoFormatDescriptionCreateFromH264ParameterSets(std::ptr::null_mut(), 2, ps.as_ptr(), sz.as_ptr(), 4, &mut self.fmt);
             if st != 0 { return Err(st); }
+            // NV12：串流標成完整範圍就要 '420f'，否則 '420v'。像素原樣輸出、範圍不轉換，著色器照這個選公式
+            let mut f = f;
+            if self.out.nv12 {
+                let fr = CMFormatDescriptionGetExtension(self.fmt, kCMFormatDescriptionExtension_FullRangeVideo);
+                self.out.full = !fr.is_null() && fr == kCFBooleanTrue;
+                f = if self.out.full { 0x3432_3066 } else { 0x3432_3076 };
+            }
             // 我們的編碼器沒有在串流裡標色彩矩陣：VideoToolbox 對高畫質會當 BT.709，
             // 其他解碼器（ffmpeg、openh264）當 BT.601，顏色會偏（純紅帶綠）。這裡明確指定 BT.601
             let ext = CMFormatDescriptionGetExtensions(self.fmt);

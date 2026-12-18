@@ -18,6 +18,8 @@ struct State {
     gl: Option<Gl>,
     /// 等著上傳的新畫格（寬、高、NV12 位元組）
     pending: Option<(usize, usize, Vec<egui::Color32>)>,
+    /// 完整範圍（0～255）；否則影像範圍（16～235）
+    full: bool,
     /// 上傳完的舊緩衝，還給解碼端重用
     spare: Option<Vec<egui::Color32>>,
     /// 上次上傳花的時間（毫秒）
@@ -42,19 +44,30 @@ in vec2 uv;
 out vec4 color;
 uniform sampler2D ty;
 uniform sampler2D tuv;
+uniform int full;
 void main() {
-    // BT.601 影像範圍（16～235）→ RGB，跟 Windows／openh264 的解碼結果一致
-    float y = (texture(ty, uv).r - 16.0 / 255.0) * 1.164383;
-    vec2 c = texture(tuv, uv).rg - 0.5;
-    vec3 rgb = vec3(y + 1.596027 * c.y, y - 0.391762 * c.x - 0.812968 * c.y, y + 2.017232 * c.x);
+    // H.264 的色度取樣點在每兩個像素的左邊那個上（不是中間）：往右挪半個亮度像素再取，文字邊緣才不會有彩邊
+    vec2 cuv = uv + vec2(0.5 / float(textureSize(ty, 0).x), 0.0);
+    float yr = texture(ty, uv).r;
+    vec2 c = texture(tuv, cuv).rg - 128.0 / 255.0;
+    vec3 rgb;
+    if (full == 1) {
+        // BT.601 完整範圍
+        rgb = vec3(yr + 1.402 * c.y, yr - 0.344136 * c.x - 0.714136 * c.y, yr + 1.772 * c.x);
+    } else {
+        // BT.601 影像範圍（16～235）
+        float y = (yr - 16.0 / 255.0) * 1.164383;
+        rgb = vec3(y + 1.596027 * c.y, y - 0.391762 * c.x - 0.812968 * c.y, y + 2.017232 * c.x);
+    }
     color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 "#;
 
 impl YuvView {
     /// 交一張新的 NV12 畫格；回傳可以重用的舊緩衝
-    pub fn set(&self, w: usize, h: usize, px: Vec<egui::Color32>) -> Option<Vec<egui::Color32>> {
+    pub fn set(&self, w: usize, h: usize, full: bool, px: Vec<egui::Color32>) -> Option<Vec<egui::Color32>> {
         let mut s = self.st.lock().unwrap();
+        s.full = full;
         let old = s.pending.replace((w, h, px)).map(|p| p.2);
         old.or_else(|| s.spare.take())
     }
@@ -89,6 +102,7 @@ impl YuvView {
                 gl.bind_texture(glow::TEXTURE_2D, Some(g.tuv));
                 gl.uniform_1_i32(gl.get_uniform_location(g.prog, "ty").as_ref(), 0);
                 gl.uniform_1_i32(gl.get_uniform_location(g.prog, "tuv").as_ref(), 1);
+                gl.uniform_1_i32(gl.get_uniform_location(g.prog, "full").as_ref(), s.full as i32);
                 gl.disable(glow::BLEND);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.active_texture(glow::TEXTURE0);

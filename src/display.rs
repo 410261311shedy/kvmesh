@@ -23,6 +23,8 @@ pub struct Frame {
     pub px: Vec<eframe::egui::Color32>,
     /// px 裡裝的是 NV12（Mac 硬體解碼）：前 w×h 位元組是亮度，後面是色度，要用顯示卡轉色
     pub nv12: bool,
+    /// NV12 是完整範圍（0～255）
+    pub full: bool,
     /// 解碼完成的時間：算它在佇列裡等了多久才畫出來
     pub at: Instant,
     pub id: u32,
@@ -239,8 +241,8 @@ pub fn start_receiver(shared: Shared) {
                     n_dec += 1;
                     // 交給畫面：舊的那張若還沒畫，就直接換掉（只顯示最新的，不排隊）
                     let mut f = rx.frame.lock().unwrap();
-                    let nv12 = dec.is_nv12();
-                    f.push_back(Frame { w, h, px: std::mem::take(&mut px), nv12, at: Instant::now(), id: frame, ts });
+                    let (nv12, full) = (dec.is_nv12(), dec.is_full());
+                    f.push_back(Frame { w, h, px: std::mem::take(&mut px), nv12, full, at: Instant::now(), id: frame, ts });
                     // 排太多就丟最舊的：寧可跳一張，也不要整體越來越慢
                     let old = if f.len() > 2 { f.pop_front() } else { None };
                     drop(f);
@@ -305,6 +307,12 @@ impl Dec {
     fn is_nv12(&self) -> bool {
         #[cfg(target_os = "macos")]
         if let Dec::Vt(d, _) = self { return d.is_nv12(); }
+        false
+    }
+
+    fn is_full(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Dec::Vt(d, _) = self { return d.is_full(); }
         false
     }
 

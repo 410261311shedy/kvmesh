@@ -268,7 +268,11 @@ impl App {
             Some(f) if f.nv12 => {
                 self.yuv_dims = Some([f.w, f.h]);
                 shown = Some((f.id, f.ts));
-                self.disp_yuv.set(f.w, f.h, f.px);
+                static RANGE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+                if RANGE.swap(f.full as i8, std::sync::atomic::Ordering::Relaxed) != f.full as i8 {
+                    self.shared.log(format!("Mac 硬體解碼：NV12 {}×{}，{}，由顯示卡轉色", f.w, f.h, if f.full { "完整範圍 0～255" } else { "影像範圍 16～235" }));
+                }
+                self.disp_yuv.set(f.w, f.h, f.full, f.px);
                 self.up_sum += self.disp_yuv.up_ms();
                 None
             }
