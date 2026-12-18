@@ -82,6 +82,31 @@ pub fn broadcast_layout(except: Option<&str>) {
     }
 }
 
+/// 串流選單：開關（游標在「取得畫面」的電腦上時才有效）
+pub fn stream_menu(open: bool) {
+    if let Some(e) = ENGINE.get() { e.lock().unwrap().set_menu(open); }
+}
+
+/// 串流選單改了設定：重新開始串流套用
+pub fn recast() {
+    if let Some(e) = ENGINE.get() {
+        let mut e = e.lock().unwrap();
+        let a = e.active.clone();
+        e.cast_follow(a.clone(), None);
+        e.cast_follow(None, a);
+    }
+}
+
+/// 串流選單「停止取得畫面」：介面已經把它從清單拿掉，這裡停掉串流
+pub fn stop_view(name: &str) {
+    if let Some(e) = ENGINE.get() {
+        let mut e = e.lock().unwrap();
+        crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(c) = e.clients.get(name) { let _ = c.tx.send(Msg::CastStop); }
+        e.set_menu(false);
+    }
+}
+
 /// 主控端介面上的遊戲模式開關：只在游標位於其他電腦時有效
 pub fn set_game_from_ui(on: bool) {
     if let Some(e) = ENGINE.get() {
@@ -402,6 +427,9 @@ impl Engine {
             let st = self.shared.lock();
             (st.cfg.view_peers.clone(), crate::display::stream_args(&st.cfg, self.size.0, self.size.1))
         };
+        // 告訴對方本機螢幕大小，讓它切成一樣的比例（全螢幕不留黑邊）
+        let mut args = args;
+        args.extend(["--fit".into(), self.size.0.to_string(), self.size.1.to_string()]);
         if let Some(o) = old.filter(|o| view.contains(o)) {
             crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(c) = self.clients.get(&o) { let _ = c.tx.send(Msg::CastStop); }
@@ -414,7 +442,26 @@ impl Engine {
         }
     }
 
+    fn set_menu(&mut self, open: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if crate::display::MENU.load(SeqCst) == open { return; }
+        // 只有游標在別台時才需要暫停；在本機時選單本來就點得到
+        if open && self.active.is_none() { return; }
+        crate::display::MENU.store(open, SeqCst);
+        if self.active.is_some() {
+            if open {
+                // 放開對方那邊按著的修飾鍵（叫出選單的 Ctrl+Alt）
+                if let Some(c) = self.active.as_ref().and_then(|a| self.clients.get(a)) {
+                    for vk in [0xA2u16, 0xA3, 0xA4, 0xA5, 0x11, 0x12] { let _ = c.tx.send(Msg::Key { vk, down: false }); }
+                }
+            }
+            plat::set_remote(!open);
+        }
+        self.shared.repaint();
+    }
+
     fn go_local(&mut self, x: i32, y: i32) {
+        crate::display::MENU.store(false, std::sync::atomic::Ordering::SeqCst);
         let old = self.active.take();
         self.cast_follow(old, None);
         self.active = None;
@@ -533,6 +580,20 @@ impl Engine {
                 self.go_local(w / 2, h / 2);
                 return true;
             }
+            // 串流選單：Ctrl+Alt+M（游標在取得畫面的電腦上時）
+            if down && vk == 0x4D && ctrl && alt && !shift && !meta {
+                let viewing = self.active.as_ref().map_or(false, |a| self.shared.lock().cfg.view_peers.contains(a));
+                if viewing || crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) {
+                    let open = !crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst);
+                    self.set_menu(open);
+                    return true;
+                }
+            }
+            // 選單開著：Esc 關掉，其他按鍵給本機（選單）用
+            if crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) {
+                if down && vk == 0x1B { self.set_menu(false); return true; }
+                return false;
+            }
             // 搶主控
             if down && hk.master.hit(vk, ctrl, alt, shift, meta) {
                 if !self.enabled { self.become_master(); }
@@ -547,6 +608,8 @@ impl Engine {
             }
         }
         if !self.enabled { return false; }
+        // 選單開著：滑鼠留在本機操作選單
+        if crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) { return false; }
         let game = self.game();
         let Some(cur) = self.active.clone() else {
             // 本機模式：偵測碰到螢幕邊緣（遊戲模式時鎖定不切換）

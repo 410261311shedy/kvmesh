@@ -63,6 +63,7 @@ pub fn start(shared: Shared) -> Result<(), String> {
                 if let Some(p) = fast::encode(&Msg::UPong { ts: t }, token, seq) { let _ = u.send_to(&p, from); }
                 continue;
             }
+            if let Msg::Btn { b, down } = m { sh_perf.log(format!("DBG udp btn {b} {down}")); }
             apply(&mut inj2.lock().unwrap(), m);
         }
     });
@@ -96,13 +97,14 @@ pub fn start(shared: Shared) -> Result<(), String> {
 static CAST: Mutex<Option<crate::winsend::Sender>> = Mutex::new(None);
 
 /// 最後一次由主控送來的游標位置：本機游標離它太遠，代表本機滑鼠動過
+pub static BTN_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_INJ: Mutex<(i32, i32)> = Mutex::new((i32::MIN, i32::MIN));
 
 fn apply(i: &mut plat::Injector, m: Msg) {
     match m {
         Msg::Pos { x, y } => { *LAST_INJ.lock().unwrap() = (x, y); i.mouse_to(x, y) }
         Msg::Rel { dx, dy } => i.mouse_rel(dx, dy),
-        Msg::Btn { b, down } => i.button(b, down),
+        Msg::Btn { b, down } => { eprintln!("DBG btn {b} {down}"); BTN_N.fetch_add(1, Ordering::Relaxed); i.button(b, down) }
         Msg::Wheel { dx, dy } => i.wheel(dx, dy),
         Msg::Key { vk, down } => i.key(vk, down),
         _ => {}
@@ -213,7 +215,7 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
                 let target = to_ip.and_then(|t| t.parse().ok()).unwrap_or(ip);
                 files::on_leave(shared.clone(), target);
             }
-            other => apply(&mut i, other),
+            other => { if let Msg::Btn { b, down } = other { shared.log(format!("DBG tcp btn {b} {down}")); } apply(&mut i, other) }
         }
     }
 }

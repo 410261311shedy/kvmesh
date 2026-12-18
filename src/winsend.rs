@@ -53,6 +53,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
     // 「自動」「畫質優先」（碼率 ≥ 20）至少保留 1080p 不縮：縮放是文字變糊的主因
     if rate >= 20e6 { max_px = max_px.max(1920.0 * 1080.0); }
     let idle = Duration::from_millis(arg(args, "--idle", 200.0) as u64);
+    // 對方螢幕大小（取得畫面時才有）：鏡像主螢幕時把解析度切成對方的比例
+    let fit_to = args.iter().position(|x| x == "--fit").and_then(|i| Some((args.get(i + 1)?.parse::<f64>().ok()?, args.get(i + 2)?.parse::<f64>().ok()?)));
     let sock = match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.connect((ip, PORT)).map(|_| s)) {
         Ok(s) => s,
         Err(e) => { shared.log(t!("無法啟動延伸螢幕：{}", e)); return None; }
@@ -117,6 +119,9 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let mut warned = false;
         let mut nstat = 0u32;
         let mut pending = false;
+        #[allow(unused_assignments)]
+        let mut fit: Option<Fit> = None;
+        let mut fit_tried = false;
         // 從用途的起始碼率開始，依網路升降
         let (mut cur_rate, mut calm) = ((rate * 0.5).max(4e6), 0u32);
         while !st.load(Ordering::SeqCst) {
@@ -129,6 +134,16 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                             sh.log(t!("投屏：擷取第二個螢幕 {}（{}×{}，位置 {},{}）。視窗拖過去就會出現在對方畫面", d.name, d.w, d.h, d.ox, d.oy));
                         } else {
                             sh.log(t!("投屏：只有一個螢幕，鏡像主螢幕。要延伸螢幕請先安裝虛擬顯示器驅動（例如 Virtual Display Driver），再到 Windows 顯示設定選「延伸這些顯示器」"));
+                        }
+                        if !d.extended && !fit_tried {
+                            fit_tried = true;
+                            if fit_to.is_none() { sh.log("投屏：對方沒有提供螢幕大小（舊版主控？）"); }
+                            if let Some((tw, th)) = fit_to {
+                                let shl = sh.clone();
+                                fit = Fit::apply(&d.name, tw, th, &move |m| shl.log(m));
+                                // 解析度換了：重新建立擷取
+                                if fit.is_some() { std::thread::sleep(Duration::from_millis(800)); continue; }
+                            }
                         }
                         dup = Some(d)
                     }
@@ -400,5 +415,67 @@ impl Dup {
         })();
         let _ = self.dup.ReleaseFrame();
         r
+    }
+}
+
+/// 串流時暫時把這個螢幕切到最接近對方比例的解析度（例如 16:9 掌機 → MacBook 的 16:10），結束時切回
+struct Fit { dev: Vec<u16>, orig: windows::Win32::Graphics::Gdi::DEVMODEW }
+
+impl Fit {
+    /// 回傳 None 代表不用換（比例已經接近）或找不到合適的模式
+    fn apply(name: &str, tw: f64, th: f64, log: &dyn Fn(String)) -> Option<Fit> {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::core::PCWSTR;
+        log(format!("投屏：對方螢幕 {tw}×{th}，本機螢幕 {name}"));
+        if tw <= 0.0 || th <= 0.0 { return None; }
+        let want = tw / th;
+        let dev: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let p = PCWSTR(dev.as_ptr());
+        unsafe {
+            let mut cur = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+            if !EnumDisplaySettingsW(p, ENUM_CURRENT_SETTINGS, &mut cur).as_bool() { log("投屏：讀不到目前解析度".into()); return None; }
+            let (cw, ch) = (cur.dmPelsWidth as f64, cur.dmPelsHeight as f64);
+            if (cw / ch - want).abs() < 0.03 { return None; }
+            let landscape = cw >= ch;
+            // 找比例最接近的；比例一樣時取像素最多、更新率跟現在一樣的
+            let mut best: Option<(f64, f64, bool, DEVMODEW)> = None;
+            let mut seen: Vec<String> = Vec::new();
+            let mut i = 0u32;
+            loop {
+                let mut m = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+                if !EnumDisplaySettingsW(p, ENUM_DISPLAY_SETTINGS_MODE(i), &mut m).as_bool() { break; }
+                i += 1;
+                let (w, h) = (m.dmPelsWidth as f64, m.dmPelsHeight as f64);
+                let k = format!("{}x{}", w, h);
+                if !seen.contains(&k) { seen.push(k); }
+                if h == 0.0 || (w >= h) != landscape || m.dmBitsPerPel != cur.dmBitsPerPel || h < 600.0 { continue; }
+                let d = (w / h - want).abs();
+                let same_hz = m.dmDisplayFrequency == cur.dmDisplayFrequency;
+                let better = match &best {
+                    None => true,
+                    Some((bd, bpx, bhz, _)) => d < bd - 0.005 || ((d - bd).abs() <= 0.005 && (w * h > *bpx || (w * h == *bpx && same_hz && !bhz))),
+                };
+                if better { best = Some((d, w * h, same_hz, m)); }
+            }
+            log(format!("投屏：可用解析度 {}", seen.join(" ")));
+            let (d, _, _, mut m) = best?;
+            if d >= (cw / ch - want).abs() - 0.01 { log(format!("投屏：這個螢幕沒有更接近對方比例的解析度，維持 {}×{}", cw, ch)); return None; }
+            m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            let r = ChangeDisplaySettingsExW(p, Some(&m), None, CDS_FULLSCREEN, None);
+            if r != DISP_CHANGE_SUCCESSFUL { log(format!("投屏：切換解析度失敗（{}）", r.0)); return None; }
+            log(format!("投屏：螢幕暫時切到 {}×{}，配合對方的比例（串流結束會切回 {}×{}）", m.dmPelsWidth, m.dmPelsHeight, cw, ch));
+            Some(Fit { dev, orig: cur })
+        }
+    }
+}
+
+impl Drop for Fit {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::*;
+        unsafe {
+            let mut o = self.orig;
+            o.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+            let _ = ChangeDisplaySettingsExW(windows::core::PCWSTR(self.dev.as_ptr()), Some(&o), None, CDS_FULLSCREEN, None);
+        }
     }
 }

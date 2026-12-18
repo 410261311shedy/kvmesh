@@ -44,6 +44,8 @@ pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 
 /// 這台主動停止顯示（取得畫面時游標離開對方）：串流還在也不顯示，等下次 CastStart
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 串流選單開著（主控端：暫停把鍵鼠送到對方，游標回到本機可以點選單）
+pub static MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 有串流進來（2 秒內有畫面）
 pub fn receiving() -> bool {

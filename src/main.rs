@@ -44,6 +44,8 @@ struct App {
     disp_full: bool,
     disp_last: Option<std::time::Instant>,
     disp_gap: f32,
+    disp_fps: f32,
+    disp_rect: egui::Rect,
     disp_n: u32,
     disp_win: std::time::Instant,
     tab: u8,
@@ -96,7 +98,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         shared.lock().repaint = Some(Box::new(move || ctx.request_repaint()));
         let cfg = shared.lock().cfg.clone();
-        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
+        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, disp_fps: 0.0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
         if app.cfg.start_hidden && app._tray.is_some() { cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         if app.cfg.autostart { app.start(); }
         app
@@ -195,6 +197,7 @@ impl App {
             let [tw, th] = t.resolution();
             let s = (full.width() / tw as f32).min(full.height() / th as f32);
             let dst = egui::Rect::from_center_size(full.center(), Vec2::new(tw as f32 * s, th as f32 * s));
+            self.disp_rect = dst;
             ui.painter().image(t.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         // 量畫面間隔（卡頓）
@@ -211,10 +214,95 @@ impl App {
             #[cfg(not(windows))]
             let split = String::new();
             self.shared.log(t!("延伸螢幕顯示：{} fps，解碼 {} ms{}，最長間隔 {} ms", format!("{:.0}", self.disp_n as f32 / now.duration_since(self.disp_win).as_secs_f32()), format!("{dec:.1}"), split, format!("{:.0}", self.disp_gap)));
+            self.disp_fps = self.disp_n as f32 / now.duration_since(self.disp_win).as_secs_f32();
             self.disp_n = 0; self.disp_gap = 0.0; self.disp_win = now;
         }
         if let Some((id, ts)) = shown { rx.shown(id, ts); }
+        self.stream_overlay(ui);
         true
+    }
+
+    #[allow(deprecated)]
+    /// 串流中的浮動狀態列＋選單（像 Parsec）：主控端按 Ctrl+Alt+M 叫出，游標暫時回到本機
+    fn stream_overlay(&mut self, ui: &mut egui::Ui) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ctx = ui.ctx().clone();
+        let (is_master, peer) = { let st = self.shared.lock(); (st.is_master, st.active.clone().filter(|a| a != "本機")) };
+        let open = display::MENU.load(SeqCst);
+        let key = if cfg!(target_os = "macos") { "Control+Option+M" } else { "Ctrl+Alt+M" };
+        // 貼著畫面的上緣（Mac 全螢幕時最上面是瀏海／選單列，放那裡會被擋）
+        let full = if self.disp_rect.is_positive() { self.disp_rect } else { ctx.content_rect() };
+        let name = peer.clone().unwrap_or_else(|| t!("對方").to_string());
+        let label = format!("{}  ·  {:.0} fps  ·  {} {}", name, self.disp_fps, key, t!("選單"));
+        let pill = egui::Area::new(egui::Id::new("kv_pill")).order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(full.center().x - 150.0, full.top() + 10.0))
+            .show(&ctx, |ui| {
+                egui::Frame::new().fill(Color32::from_black_alpha(if open { 220 } else { 150 })).corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
+                        ui.set_width(272.0);
+                        ui.add(egui::Label::new(egui::RichText::new(label).color(Color32::WHITE).size(13.0)).sense(egui::Sense::click()))
+                    }).inner
+            }).inner;
+        if pill.clicked() {
+            if is_master { server::stream_menu(!open); } else { display::MENU.store(!open, SeqCst); }
+        }
+        if !display::MENU.load(SeqCst) { return; }
+        let mut close = false;
+        let mut changed = false;
+        let mut stop = false;
+        egui::Area::new(egui::Id::new("kv_menu")).order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(full.center().x - 170.0, full.top() + 50.0))
+            .show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(14).show(ui, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(egui::RichText::new(t!("{} 的畫面", name)).strong().size(16.0));
+                    let dec = display::rx().map_or(0.0, |r| r.stat.lock().unwrap().1);
+                    hint(ui, &t!("{} fps · 解碼 {} ms", format!("{:.0}", self.disp_fps), format!("{dec:.1}")));
+                    if is_master {
+                        ui.add_space(6.0);
+                        ui.label(t!("用途"));
+                        ui.horizontal_wrapped(|ui| {
+                            for (i, n) in [t!("自動"), t!("流暢優先"), t!("畫質優先"), t!("靜態畫面")].iter().enumerate() {
+                                if ui.selectable_label(self.cfg.disp_preset == i as u8, *n).clicked() && self.cfg.disp_preset != i as u8 {
+                                    self.cfg.disp_preset = i as u8; changed = true;
+                                }
+                            }
+                        });
+                        let res = [t!("依用途自動"), t!("原生"), "1080p", "900p", "720p"];
+                        ui.horizontal(|ui| {
+                            ui.label(t!("解析度"));
+                            egui::ComboBox::from_id_salt("m_res").selected_text(res[self.cfg.disp_res.min(4) as usize]).show_ui(ui, |ui| {
+                                for (i, r) in res.iter().enumerate() { changed |= ui.selectable_value(&mut self.cfg.disp_res, i as u8, *r).changed(); }
+                            });
+                            ui.label(t!("幀率"));
+                            let fl = |f: u32| if f == 0 { t!("依用途自動").to_string() } else { format!("{f} fps") };
+                            egui::ComboBox::from_id_salt("m_fps").selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
+                                for f in [0u32, 60, 30, 15] { changed |= ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)).changed(); }
+                            });
+                        });
+                        hint(ui, t!("改了立刻套用，畫面會重新連一下"));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t!("繼續操作（Esc）")).clicked() { close = true; }
+                        if is_master && peer.is_some() && ui.button(t!("停止取得畫面")).clicked() { stop = true; }
+                    });
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
+        if changed {
+            self.commit();
+            server::recast();
+        }
+        if stop {
+            if let Some(p) = &peer {
+                self.cfg.view_peers.retain(|v| v != p);
+                self.commit();
+                server::stop_view(p);
+            }
+        } else if close {
+            if is_master { server::stream_menu(false); } else { display::MENU.store(false, SeqCst); }
+        }
     }
 
     fn commit(&mut self) {
