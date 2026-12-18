@@ -128,9 +128,8 @@ extern "C" fn tap_cb(_p: Ref, t: u32, e: Ref, _i: *mut c_void) -> Ref {
         };
         let is_move = matches!(ev, Ev::Move { .. });
         if cb(ev) {
-            if is_move {
-                if let Some((x, y)) = *PARK.lock().unwrap() { CGWarpMouseCursorPosition(CGPoint { x, y }); }
-            }
+            // 遠端模式下游標已經跟滑鼠脫鉤、停在原地，不用再拉回中央
+            let _ = is_move;
             std::ptr::null_mut()
         } else { e }
     }
@@ -219,7 +218,10 @@ pub fn set_remote(on: bool) {
     if on { *ENTERED.lock().unwrap() = Some(std::time::Instant::now()); }
     unsafe {
         if on { CGWarpMouseCursorPosition(CGPoint { x: w as f64 / 2.0, y: h as f64 / 2.0 }); }
-        CGAssociateMouseAndMouseCursorPosition(true);
+        // 遠端模式：游標跟滑鼠脫鉤（游標停在中央不動，事件照樣帶移動量）。
+        // 以前是每次移動都把游標拉回中央，但 macOS 每次被程式移動游標後會短暫不送滑鼠事件，
+        // 移動就會一頓一頓（紀錄裡最長間隔 160～290 ms）
+        CGAssociateMouseAndMouseCursorPosition(!on);
         // 記住是否已隱藏，避免隱藏/顯示次數對不上導致游標消失
         if on != HIDDEN.swap(on, std::sync::atomic::Ordering::SeqCst) {
             if on { CGDisplayHideCursor(0); } else { CGDisplayShowCursor(0); }
