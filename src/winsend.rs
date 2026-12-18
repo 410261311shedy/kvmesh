@@ -93,6 +93,11 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         });
     }
 
+    // 聲音：擷取這台正在播放的聲音，跟畫面走同一條 UDP
+    if let Ok(asock) = sock.try_clone() {
+        let sh = shared.clone();
+        crate::winaudio::start(asock, stop.clone(), move |m| sh.log(m));
+    }
     // 送出執行緒：平滑送出要花時間，不能卡住下一張的擷取與編碼
     let (send_tx, send_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, bool, u64)>(3);
     // 目前的目標碼率（bps）：送出速度跟著它走，不用設定的最高碼率（慢的網路一次灌太快會整串掉包）

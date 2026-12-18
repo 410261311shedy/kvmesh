@@ -528,6 +528,8 @@ impl Engine {
     fn end_view(&mut self) {
         let Some(n) = self.viewing.take() else { return };
         self.shared.log(t!("結束取得畫面：{}", n));
+        #[cfg(target_os = "macos")]
+        crate::macaudio::stop();
         if self.active.as_ref() == Some(&n) {
             if let Some(c) = self.clients.get(&n) { let _ = c.tx.send(Msg::Leave { to_ip: None }); }
             if self.game() { self.set_game(false); }

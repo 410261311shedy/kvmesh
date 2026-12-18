@@ -131,7 +131,7 @@ pub fn start_receiver(shared: Shared) {
         #[cfg(windows)]
         let viewer = crate::d3dview::start(rx.clone(), shared.clone());
         let Some(mut dec) = Dec::new(&shared) else { return };
-        let mut buf = vec![0u8; 2048];
+        let mut buf = vec![0u8; 8192];
         // 正在組的畫格：片段
         let mut cur: u32 = 0;
         let mut parts: HashMap<u16, Vec<u8>> = HashMap::new();
@@ -160,6 +160,12 @@ pub fn start_receiver(shared: Shared) {
             let c = u16::from_le_bytes(buf[10..12].try_into().unwrap());
             let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
             if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
+            // 聲音（idx＝取樣率/100）
+            if ty == 8 {
+                #[cfg(target_os = "macos")]
+                crate::macaudio::push(frame, idx as u32 * 100, &buf[20..n]);
+                continue;
+            }
             if ty != 1 && ty != 7 { continue; }
             // 新的串流（第一次、換了來源、或停過 3 秒以上）都記一筆
             if !started || gap > Duration::from_secs(3) { started = true; shared.log(t!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
@@ -223,6 +229,8 @@ pub fn start_receiver(shared: Shared) {
             if win5.elapsed() >= Duration::from_secs(5) {
                 let s = win5.elapsed().as_secs_f32();
                 shared.log(format!("延伸螢幕接收：收齊 {:.0}/s（其中 FEC 補回 {:.0}/s）、缺封包 {:.0}/s、等關鍵畫格丟掉 {:.0}/s、解碼 {:.0}/s（來不及畫被蓋掉 {:.0}/s、擠在一起到 {:.0}/s）", n_full as f32 / s, n_fixed as f32 / s, n_broken as f32 / s, n_wait as f32 / s, n_dec as f32 / s, n_over as f32 / s, n_bunch as f32 / s));
+                #[cfg(target_os = "macos")]
+                { let (ms, lost) = crate::macaudio::stat(); if ms > 0.0 || lost > 0 { shared.log(format!("聲音：緩衝 {ms:.0} ms，累計掉包 {lost}")); } }
                 n_over = 0; n_bunch = 0;
                 n_fixed = 0; n_full = 0; n_wait = 0; n_dec = 0; n_broken = 0; win5 = Instant::now();
             }

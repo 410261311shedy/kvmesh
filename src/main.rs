@@ -22,6 +22,10 @@ mod nvenc;
 mod nvenc_abi;
 #[cfg(windows)]
 mod encbench;
+#[cfg(windows)]
+mod winaudio;
+#[cfg(target_os = "macos")]
+mod macaudio;
 mod fast;
 mod files;
 mod plat;
