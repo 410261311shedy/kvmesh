@@ -10,7 +10,42 @@ use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct Client { tx: Sender<Msg>, os: String, w: i32, h: i32, ip: IpAddr, token: u64, stream: TcpStream, last_pong: Instant }
+struct Client {
+    tx: Sender<Msg>, os: String,
+    /// 對方整個桌面（所有螢幕的外框）的大小；游標座標以外框左上角為 0,0
+    w: i32, h: i32,
+    /// 外框左上角在對方桌面座標的位置（送 Pos 時加回去）
+    ox: i32, oy: i32,
+    /// 每個螢幕 [x, y, w, h]，相對外框
+    mons: Vec<[i32; 4]>,
+    ip: IpAddr, token: u64, stream: TcpStream, last_pong: Instant,
+}
+
+/// 把點放進最近的螢幕裡（螢幕之間有空隙、或從外框角落進來時用）
+fn snap(mons: &[[i32; 4]], x: f64, y: f64) -> (f64, f64) {
+    let mut best = (x, y, f64::MAX);
+    for m in mons {
+        let cx = x.clamp(m[0] as f64, (m[0] + m[2] - 1) as f64);
+        let cy = y.clamp(m[1] as f64, (m[1] + m[3] - 1) as f64);
+        let d = (cx - x).powi(2) + (cy - y).powi(2);
+        if d < best.2 { best = (cx, cy, d); }
+    }
+    (best.0, best.1)
+}
+
+fn inside(mons: &[[i32; 4]], x: f64, y: f64) -> bool {
+    mons.iter().any(|m| x >= m[0] as f64 && y >= m[1] as f64 && x < (m[0] + m[2]) as f64 && y < (m[1] + m[3]) as f64)
+}
+
+/// 從 Hello 的螢幕清單算外框：回傳 (外框寬, 高, 左, 上, 相對外框的螢幕清單)
+fn desktop(w: i32, h: i32, mons: &[[i32; 4]]) -> (i32, i32, i32, i32, Vec<[i32; 4]>) {
+    if mons.is_empty() { return (w, h, 0, 0, vec![[0, 0, w, h]]); }
+    let l = mons.iter().map(|m| m[0]).min().unwrap();
+    let t = mons.iter().map(|m| m[1]).min().unwrap();
+    let r = mons.iter().map(|m| m[0] + m[2]).max().unwrap();
+    let b = mons.iter().map(|m| m[1] + m[3]).max().unwrap();
+    (r - l, b - t, l, t, mons.iter().map(|m| [m[0] - l, m[1] - t, m[2], m[3]]).collect())
+}
 
 struct Engine {
     shared: Shared,
@@ -152,12 +187,12 @@ pub fn init(shared: Shared) -> Result<(), String> {
 
 fn connect(eng: E, name: String, ip: IpAddr) {
     let shared = eng.lock().unwrap().shared.clone();
-    let res = (|| -> std::io::Result<(TcpStream, BufReader<TcpStream>, String, String, i32, i32, u64)> {
+    let res = (|| -> std::io::Result<(TcpStream, BufReader<TcpStream>, String, String, i32, i32, u64, Vec<[i32; 4]>)> {
         let mut s = TcpStream::connect_timeout(&SocketAddr::new(ip, CTRL_PORT), Duration::from_secs(3))?;
         s.set_nodelay(true)?;
         let mut r = BufReader::new(s.try_clone()?);
         s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let Msg::Hello { name, os, w, h, challenge } = read_msg(&mut r)? else { return Err(std::io::ErrorKind::InvalidData.into()) };
+        let Msg::Hello { name, os, w, h, challenge, mons } = read_msg(&mut r)? else { return Err(std::io::ErrorKind::InvalidData.into()) };
         if let Some(n) = challenge {
             let pin = shared.lock().cfg.pin.clone();
             send_msg(&mut s, &Msg::Auth { mac: hmac_hex(&pin, &n) })?;
@@ -168,9 +203,9 @@ fn connect(eng: E, name: String, ip: IpAddr) {
         }
         let token = match read_msg(&mut r)? { Msg::Session { token } => token, _ => 0 };
         s.set_read_timeout(None)?;
-        Ok((s, r, name, os, w, h, token))
+        Ok((s, r, name, os, w, h, token, mons))
     })();
-    let (s, mut r, name2, os, w, h, token) = match res {
+    let (s, mut r, name2, os, w, h, token, mons) = match res {
         Ok(_) if !eng.lock().unwrap().enabled => { eng.lock().unwrap().connecting.remove(&name); return; }
         Ok(v) => v,
         Err(e) => {
@@ -187,7 +222,9 @@ fn connect(eng: E, name: String, ip: IpAddr) {
         let _ = tx.send(Msg::Layout { layout });
         // 同名電腦重新連上（對方重開）：如果游標正在那台，先回本機，避免輸入被送到新連線
         if e.active.as_deref() == Some(name2.as_str()) { let (w, h) = e.size; e.go_local(w / 2, h / 2); e.shared.log(t!("{} 重新連線，游標先回本機", name2)); }
-        e.clients.insert(name2.clone(), Client { tx, os: os.clone(), w, h, ip, token, stream: s.try_clone().unwrap(), last_pong: Instant::now() });
+        let (dw, dh, ox, oy, rel) = desktop(w, h, &mons);
+        if rel.len() > 1 { e.shared.log(t!("{} 有 {} 個螢幕，整個桌面 {}×{}：游標可以在它們之間移動", name2, rel.len(), dw, dh)); }
+        e.clients.insert(name2.clone(), Client { tx, os: os.clone(), w: dw, h: dh, ox, oy, mons: rel, ip, token, stream: s.try_clone().unwrap(), last_pong: Instant::now() });
     }
     {
         let mut st = shared.lock();
@@ -224,6 +261,13 @@ fn connect(eng: E, name: String, ip: IpAddr) {
                 }
                 broadcast_layout(Some(&name2));
                 shared.repaint();
+            }
+            Ok(Msg::Cursor { x, y }) => {
+                // 被控端本機滑鼠動了：同步主控記的位置，之後從那裡繼續移動
+                let mut e = eng.lock().unwrap();
+                if e.active.as_deref() == Some(name2.as_str()) {
+                    if let Some(c) = e.clients.get(&name2) { let (ox, oy) = (c.ox, c.oy); e.vx = (x - ox) as f64; e.vy = (y - oy) as f64; }
+                }
             }
             Ok(Msg::GameMode { on }) => {
                 let mut e = eng.lock().unwrap();
@@ -351,7 +395,28 @@ impl Engine {
         self.shared.repaint();
     }
 
+    /// 取得畫面：游標進入設定好的電腦就請它串流過來，離開就停
+    fn cast_follow(&mut self, old: Option<String>, new: Option<String>) {
+        if old == new { return; }
+        let (view, args) = {
+            let st = self.shared.lock();
+            (st.cfg.view_peers.clone(), crate::display::stream_args(&st.cfg, self.size.0, self.size.1))
+        };
+        if let Some(o) = old.filter(|o| view.contains(o)) {
+            crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(c) = self.clients.get(&o) { let _ = c.tx.send(Msg::CastStop); }
+            self.shared.repaint();
+        }
+        if let Some(n) = new.filter(|n| view.contains(n)) {
+            crate::display::HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(c) = self.clients.get(&n) { let _ = c.tx.send(Msg::CastStart { args }); }
+            self.shared.repaint();
+        }
+    }
+
     fn go_local(&mut self, x: i32, y: i32) {
+        let old = self.active.take();
+        self.cast_follow(old, None);
         self.active = None;
         plat::set_game_accel(false);
         plat::set_remote(false);
@@ -370,6 +435,7 @@ impl Engine {
             _ => (frac * w as f64, (h - 2) as f64),
         };
         let to_ip = self.clients.get(&to).map(|c| c.ip);
+        if to != self.me { let old = self.active.clone(); self.cast_follow(old, Some(to.clone())); }
         self.shared.log(t!("切換 {} → {}：進入點 ({}, {})，對方螢幕 {}×{}",
             self.active.clone().unwrap_or_else(|| self.me.clone()), to, format!("{x:.0}"), format!("{y:.0}"), w, h));
         // 離開舊畫面：帶走剪貼簿與檔案
@@ -402,10 +468,12 @@ impl Engine {
             self.go_local(x as i32, y as i32);
         } else {
             self.active = Some(to.clone());
+            // 外框角落可能沒有螢幕：放進最近的螢幕
+            let (x, y, ox, oy) = { let c = &self.clients[&to]; let (x, y) = snap(&c.mons, x, y); (x, y, c.ox, c.oy) };
             self.vx = x;
             self.vy = y;
             let _ = self.clients[&to].tx.send(Msg::Enter);
-            self.fast(&to, Msg::Pos { x: x as i32, y: y as i32 });
+            self.fast(&to, Msg::Pos { x: x as i32 + ox, y: y as i32 + oy });
             let auto_game = self.shared.lock().cfg.game_peers.contains(&to);
             self.shared.lock().active = Some(to.clone());
             if auto_game {
@@ -504,7 +572,7 @@ impl Engine {
             self.go_local(w / 2, h / 2);
             return false;
         };
-        let (cw, ch, cos) = (c.w as f64, c.h as f64, c.os.clone());
+        let (cw, ch, cos, ox, oy, mons) = (c.w as f64, c.h as f64, c.os.clone(), c.ox, c.oy, c.mons.clone());
         match ev {
             Ev::Move { dx, dy, .. } => {
                 if dx == 0 && dy == 0 { return true; }
@@ -513,6 +581,7 @@ impl Engine {
                     self.fast(&cur, Msg::Rel { dx, dy });
                     return true;
                 }
+                let (px, py) = (self.vx, self.vy);
                 self.vx += dx as f64;
                 self.vy += dy as f64;
                 let d = if self.vx < 0.0 { Some((-1, 0)) } else if self.vx >= cw { Some((1, 0)) }
@@ -526,7 +595,14 @@ impl Engine {
                     self.vx = self.vx.clamp(0.0, cw - 1.0);
                     self.vy = self.vy.clamp(0.0, ch - 1.0);
                 }
-                let (x, y) = (self.vx as i32, self.vy as i32);
+                // 在外框裡但不在任何螢幕上（螢幕大小不同、上下錯開的空隙）：
+                // 只沿著還在螢幕上的那個方向移動，像 Windows 本身一樣被邊擋住
+                if !inside(&mons, self.vx, self.vy) {
+                    if inside(&mons, self.vx, py) { self.vy = py; }
+                    else if inside(&mons, px, self.vy) { self.vx = px; }
+                    else { let (sx, sy) = snap(&mons, self.vx, self.vy); self.vx = sx; self.vy = sy; }
+                }
+                let (x, y) = (self.vx as i32 + ox, self.vy as i32 + oy);
                 self.fast(&cur, Msg::Pos { x, y });
             }
             Ev::Btn { b, down } => self.fast(&cur, Msg::Btn { b, down }),

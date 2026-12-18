@@ -325,6 +325,11 @@ impl App {
                         if is_disp { self.cfg.display_peers.push(n.clone()); self.cfg.game_peers.retain(|g| g != n); } else { self.cfg.display_peers.retain(|g| g != n); }
                         ui.close();
                     }
+                    let mut is_view = self.cfg.view_peers.contains(n);
+                    if ui.checkbox(&mut is_view, t!("取得畫面（游標進入時在這台全螢幕顯示它的畫面）")).changed() {
+                        if is_view { self.cfg.view_peers.push(n.clone()); self.cfg.display_peers.retain(|g| g != n); } else { self.cfg.view_peers.retain(|g| g != n); }
+                        ui.close();
+                    }
                     if ui.checkbox(&mut is_game, t!("遊戲電腦（游標進入後自動鎖定）")).changed() {
                         if is_game { self.cfg.game_peers.push(n.clone()); self.cfg.display_peers.retain(|g| g != n); } else { self.cfg.game_peers.retain(|g| g != n); }
                         ui.close();
@@ -332,6 +337,7 @@ impl App {
                     if !online && ui.button(t!("從佈局移除")).clicked() { remove = Some(n.clone()); ui.close(); }
                 });
                 if self.cfg.display_peers.contains(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, t!("延伸螢幕"), FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
+                if self.cfg.view_peers.contains(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, t!("取得畫面"), FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
                 if is_game { painter.text(rect.right_top() + Vec2::new(-6.0, 6.0), Align2::RIGHT_TOP, t!("遊戲"), FontId::proportional(10.0), Color32::from_rgb(255, 210, 120)); }
             }
         }

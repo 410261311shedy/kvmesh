@@ -170,6 +170,9 @@ pub fn screen_size() -> (i32, i32) {
     (r.s.w as i32, r.s.h as i32)
 }
 
+/// 螢幕清單：Mac 目前只回報主螢幕（多螢幕之後再做）
+pub fn monitors() -> Vec<[i32; 4]> { let (w, h) = screen_size(); vec![[0, 0, w, h]] }
+
 /// 進入/離開遠端模式：凍結並隱藏本機游標
 pub fn set_remote(on: bool) {
     let (w, h) = screen_size();

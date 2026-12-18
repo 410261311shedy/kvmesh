@@ -83,15 +83,24 @@ pub fn start(shared: Shared) -> Result<(), String> {
                 }
                 sh.repaint();
                 if let Ok(mut i) = inj.lock() { i.release_all(); }
+                #[cfg(windows)]
+                { *CAST.lock().unwrap() = None; } // 主控斷線：停止串流
             });
         }
     });
     Ok(())
 }
 
+/// 取得畫面：送給主控的串流（斷線或 CastStop 時清掉）
+#[cfg(windows)]
+static CAST: Mutex<Option<crate::winsend::Sender>> = Mutex::new(None);
+
+/// 最後一次由主控送來的游標位置：本機游標離它太遠，代表本機滑鼠動過
+static LAST_INJ: Mutex<(i32, i32)> = Mutex::new((i32::MIN, i32::MIN));
+
 fn apply(i: &mut plat::Injector, m: Msg) {
     match m {
-        Msg::Pos { x, y } => i.mouse_to(x, y),
+        Msg::Pos { x, y } => { *LAST_INJ.lock().unwrap() = (x, y); i.mouse_to(x, y) }
         Msg::Rel { dx, dy } => i.mouse_rel(dx, dy),
         Msg::Btn { b, down } => i.button(b, down),
         Msg::Wheel { dx, dy } => i.wheel(dx, dy),
@@ -108,7 +117,7 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
     let challenge = if trusted { None } else { Some(nonce()) };
     let (w, h) = plat::screen_size();
     let name = shared.lock().cfg.name.clone();
-    send_msg(&mut s, &Msg::Hello { name, os: this_os().into(), w, h, challenge: challenge.clone() })?;
+    send_msg(&mut s, &Msg::Hello { name, os: this_os().into(), w, h, challenge: challenge.clone(), mons: plat::monitors() })?;
     if let Some(n) = challenge {
         let pin = shared.lock().cfg.pin.clone();
         match read_msg(&mut r)? {
@@ -135,6 +144,26 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
     shared.log(t!("主控端已連入：{}{}", ip, if trusted { t!("（Tailscale／信任）") } else { t!("（已驗證配對碼）") }));
     *MASTER.lock().unwrap() = s.try_clone().ok();
     let wr = Arc::new(Mutex::new(s));
+    // 被控中本機滑鼠也能用：本機游標跟主控送來的位置不同時，回報給主控同步
+    #[cfg(windows)]
+    {
+        let (wr, sh) = (wr.clone(), shared.clone());
+        std::thread::spawn(move || {
+            let mut sent = (i32::MIN, i32::MIN);
+            while GEN.load(Ordering::SeqCst) == my_gen {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                if sh.lock().active.as_deref() != Some("本機") { sent = (i32::MIN, i32::MIN); continue; }
+                let c = plat::cursor();
+                let inj = *LAST_INJ.lock().unwrap();
+                let far = (c.0 - inj.0).abs() > 2 || (c.1 - inj.1).abs() > 2;
+                if far && c != sent {
+                    if send_msg(&mut wr.lock().unwrap(), &Msg::Cursor { x: c.0, y: c.1 }).is_err() { break; }
+                    sent = c;
+                    *LAST_INJ.lock().unwrap() = c;
+                }
+            }
+        });
+    }
     loop {
         let m = read_msg(&mut r)?;
         if GEN.load(Ordering::SeqCst) != my_gen { return Ok(()); } // 被新連線取代
@@ -142,6 +171,20 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
         match m {
             Msg::Clip { text } => files::set_text(&text),
             Msg::GameMode { on } => { shared.lock().game = on; shared.repaint(); }
+            // 主控要取得這台的畫面：串流給主控（目前只有 Windows 能送）
+            Msg::CastStart { args } => {
+                #[cfg(windows)]
+                {
+                    let mut c = CAST.lock().unwrap();
+                    if c.is_none() { *c = crate::winsend::start(shared, "主控", ip, &args); }
+                }
+                #[cfg(not(windows))]
+                { let _ = args; shared.log(t!("這台還不能送出畫面（取得畫面目前只支援 Windows）")); }
+            }
+            Msg::CastStop => {
+                #[cfg(windows)]
+                { *CAST.lock().unwrap() = None; }
+            }
             Msg::Stats { rtt } => { shared.lock().perf.rtt = rtt; }
             Msg::Layout { layout } => {
                 let mut st = shared.lock();

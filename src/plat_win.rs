@@ -210,6 +210,23 @@ pub fn start_capture(cb: Cb) -> Result<(), String> {
 
 pub fn screen_size() -> (i32, i32) { unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) } }
 
+#[repr(C)] struct RECTI { l: i32, t: i32, r: i32, b: i32 }
+#[link(name = "user32")]
+extern "system" { fn EnumDisplayMonitors(hdc: H, clip: *const RECTI, cb: unsafe extern "system" fn(H, H, *mut RECTI, isize) -> i32, data: isize) -> i32; }
+unsafe extern "system" fn mon_cb(_: H, _: H, r: *mut RECTI, d: isize) -> i32 {
+    let v = &mut *(d as *mut Vec<[i32; 4]>);
+    let r = &*r;
+    v.push([r.l, r.t, r.r - r.l, r.b - r.t]);
+    1
+}
+/// 所有螢幕在桌面座標的 [x, y, w, h]（主螢幕左上角是 0,0，其他螢幕可能是負座標）
+pub fn monitors() -> Vec<[i32; 4]> {
+    let mut v: Vec<[i32; 4]> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), mon_cb, &mut v as *mut _ as isize); }
+    if v.is_empty() { let (w, h) = screen_size(); v.push([0, 0, w, h]); }
+    v
+}
+
 pub fn set_remote(on: bool) {
     let (w, h) = screen_size();
     let park = (w / 2, h / 2);

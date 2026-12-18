@@ -97,6 +97,8 @@ pub struct Config {
     pub start_hidden: bool,
     /// 當作延伸螢幕的電腦（Mac 主控串流畫面過去）
     pub display_peers: Vec<String>,
+    /// 游標進入時把它的畫面顯示在這台的電腦（取得畫面）
+    pub view_peers: Vec<String>,
     /// 延伸螢幕畫質：0 自動（依網路）1 流暢優先 2 畫質優先 3 靜態畫面（放歌、看文件，省流量）
     pub disp_preset: u8,
     /// 編碼解析度：0 依畫質自動 1 跟對方螢幕 2 1080p 3 900p 4 720p
@@ -186,6 +188,7 @@ impl Default for Config {
             tray: true,
             start_hidden: false,
             display_peers: vec![],
+            view_peers: vec![],
             disp_preset: 0,
             disp_res: 0,
             disp_fps: 0,
@@ -237,7 +240,8 @@ pub fn save_config(c: &Config) {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "t")]
 pub enum Msg {
-    Hello { name: String, os: String, w: i32, h: i32, challenge: Option<String> },
+    /// mons：每個螢幕在桌面座標的 [x, y, w, h]（舊版沒有，就當成只有一個 w×h 螢幕）
+    Hello { name: String, os: String, w: i32, h: i32, challenge: Option<String>, #[serde(default)] mons: Vec<[i32; 4]> },
     Auth { mac: String },
     Ok,
     Deny,
@@ -262,6 +266,11 @@ pub enum Msg {
     Rel { dx: i32, dy: i32 },
     UPing { ts: u64 },
     UPong { ts: u64 },
+    /// 被控端本機的滑鼠動了：回報目前游標位置（桌面座標），讓主控同步，兩邊鍵鼠可以同時用
+    Cursor { x: i32, y: i32 },
+    /// 主控要被控端把畫面串流過來（取得畫面）；args 同 stream_args
+    CastStart { args: Vec<String> },
+    CastStop,
 }
 
 pub fn send_msg(s: &mut TcpStream, m: &Msg) -> std::io::Result<()> {

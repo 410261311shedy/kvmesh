@@ -42,9 +42,12 @@ static RX: std::sync::OnceLock<Arc<Rx>> = std::sync::OnceLock::new();
 
 pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 
+/// 這台主動停止顯示（取得畫面時游標離開對方）：串流還在也不顯示，等下次 CastStart
+pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 有串流進來（2 秒內有畫面）
 pub fn receiving() -> bool {
-    rx().map_or(false, |r| r.last.lock().unwrap().is_some() && r.alive.lock().unwrap().map_or(false, |t| t.elapsed() < Duration::from_secs(3)))
+    !HOLD.load(std::sync::atomic::Ordering::Relaxed) && rx().map_or(false, |r| r.last.lock().unwrap().is_some() && r.alive.lock().unwrap().map_or(false, |t| t.elapsed() < Duration::from_secs(3)))
 }
 
 fn header(ty: u8, frame: u32, ts: u64) -> [u8; 20] {
