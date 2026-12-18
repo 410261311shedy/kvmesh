@@ -53,6 +53,10 @@ static RX: std::sync::OnceLock<Arc<Rx>> = std::sync::OnceLock::new();
 pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 
 /// 這台主動停止顯示（取得畫面時游標離開對方）：串流還在也不顯示，等下次 CastStart
+/// 最後一次解出畫面距今多久（沒有串流時為 None）：判斷對方是否還活著時參考
+pub fn last_frame_age() -> Option<Duration> {
+    RX.get().and_then(|r| *r.last.lock().unwrap()).map(|t| t.elapsed())
+}
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 前向錯誤更正（Reed-Solomon，見 fec.rs）：一張畫格的封包每 fec::GROUP 個一組，每組配幾個同位封包（type 7，idx = 組號<<8 | 第幾個）。
 /// 某組缺的資料封包數 ≤ 收到的同位封包數：補回來

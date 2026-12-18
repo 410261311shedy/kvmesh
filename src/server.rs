@@ -290,7 +290,12 @@ pub fn init(shared: Shared) -> Result<(), String> {
         for n in names { e.fast(&n, Msg::UPing { ts: fast::now_us() }); }
         // 安全：正在控制的那台超過 3 秒沒回應，就斷開並回到本機，避免本機輸入一直被吞掉
         if let Some(a) = e.active.clone() {
-            let dead = e.clients.get(&a).map_or(true, |c| c.token != 0 && c.last_pong.elapsed() > Duration::from_secs(3));
+            // 正在看它的畫面、畫面還在進來：就算回應封包偶爾掉了也不算斷線（串流中 Wi-Fi 很忙）
+            let video_ok = e.viewing.as_deref() == Some(a.as_str()) && crate::display::last_frame_age().map_or(false, |d| d < Duration::from_secs(2));
+            let limit = if e.viewing.as_deref() == Some(a.as_str()) { 6 } else { 3 };
+            let quiet = e.clients.get(&a).map(|c| c.last_pong.elapsed());
+            if let Some(q) = quiet { if q > Duration::from_millis(1500) && q < Duration::from_millis(2500) { e.shared.log(format!("{a} 已 {:.1} 秒沒回應（畫面{}）", q.as_secs_f32(), if video_ok { "還在進來" } else { "也停了" })); } }
+            let dead = !video_ok && e.clients.get(&a).map_or(true, |c| c.token != 0 && c.last_pong.elapsed() > Duration::from_secs(limit));
             if dead {
                 if let Some(c) = e.clients.remove(&a) { let _ = c.stream.shutdown(std::net::Shutdown::Both); }
                 let (w, h) = e.size;
