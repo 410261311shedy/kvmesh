@@ -9,6 +9,8 @@ mod display;
 mod mfdec;
 #[cfg(windows)]
 mod d3dview;
+#[cfg(windows)]
+mod winsend;
 mod fast;
 mod files;
 mod plat;
@@ -186,7 +188,12 @@ impl App {
         let r = ui.max_rect().expand(20.0);
         ui.painter().rect_filled(r, 0.0, Color32::BLACK);
         if let Some(t) = &self.disp_tex {
-            ui.painter().image(t.id(), ctx.content_rect(), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            // 等比例置中（Windows 16:9 投到 Mac 16:10 時不拉伸）
+            let full = ctx.content_rect();
+            let [tw, th] = t.resolution();
+            let s = (full.width() / tw as f32).min(full.height() / th as f32);
+            let dst = egui::Rect::from_center_size(full.center(), Vec2::new(tw as f32 * s, th as f32 * s));
+            ui.painter().image(t.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         // 量畫面間隔（卡頓）
         let now = std::time::Instant::now();
@@ -314,7 +321,7 @@ impl App {
                 let mut is_game = self.cfg.game_peers.contains(n);
                 resp.context_menu(|ui| {
                     let mut is_disp = self.cfg.display_peers.contains(n);
-                    if ui.checkbox(&mut is_disp, t!("延伸螢幕（Mac 主控把畫面串流過去，用主控鍵鼠）")).changed() {
+                    if ui.checkbox(&mut is_disp, if cfg!(windows) { t!("投屏（把這台的畫面串流過去，用這台鍵鼠）") } else { t!("延伸螢幕（Mac 主控把畫面串流過去，用主控鍵鼠）") }).changed() {
                         if is_disp { self.cfg.display_peers.push(n.clone()); self.cfg.game_peers.retain(|g| g != n); } else { self.cfg.display_peers.retain(|g| g != n); }
                         ui.close();
                     }
@@ -518,8 +525,13 @@ impl App {
 
     fn tab_display(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            ui.label(egui::RichText::new(t!("把另一台電腦當這台 Mac 的第二個螢幕")).strong());
-            hint(ui, t!("Mac 會多一個虛擬螢幕，畫面串流到那台全螢幕顯示；視窗可以直接拖過去，用這台的鍵盤滑鼠操作。目前只支援 Mac 當主控。"));
+            if cfg!(windows) {
+                ui.label(egui::RichText::new(t!("把這台 Windows 的畫面投到另一台電腦")).strong());
+                hint(ui, t!("這台當主控時，主螢幕的畫面（鏡像）會串流到勾選的電腦全螢幕顯示，用這台的鍵盤滑鼠操作。目前用軟體編碼，畫面卡的話選「流暢優先」。"));
+            } else {
+                ui.label(egui::RichText::new(t!("把另一台電腦當這台 Mac 的第二個螢幕")).strong());
+                hint(ui, t!("Mac 會多一個虛擬螢幕，畫面串流到那台全螢幕顯示；視窗可以直接拖過去，用這台的鍵盤滑鼠操作。目前只支援 Mac 當主控。"));
+            }
         });
         section(ui, t!("要當延伸螢幕的電腦"));
         let peers: Vec<(String, bool, String)> = {

@@ -22,5 +22,17 @@ cat > "$APP/Contents/Info.plist" <<P
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 P
-codesign --force --deep -s - "$APP"
+# 用固定憑證簽名，macOS 的權限（輔助使用、螢幕錄製）才會跨版本保留；
+# ad-hoc（-s -）每次編譯身分都不同，更新後要重新授權。
+# 設定 KVMESH_SIGN_ID="憑證名稱"，或鑰匙圈裡有名為 "KVMesh Dev" 的程式碼簽名憑證就自動使用。
+SIGN_ID="${KVMESH_SIGN_ID:-}"
+if [ -z "$SIGN_ID" ] && security find-identity -p codesigning | grep -q '"KVMesh Dev"'; then SIGN_ID="KVMesh Dev"; fi
+if [ -n "$SIGN_ID" ]; then
+  codesign --force -s "$SIGN_ID" "$APP/Contents/MacOS/kvmesh-display"
+  codesign --force -s "$SIGN_ID" "$APP"
+  echo "簽名：$SIGN_ID"
+else
+  codesign --force --deep -s - "$APP"
+  echo "簽名：ad-hoc（更新後需重新授權；見 bundle_mac.sh 說明）"
+fi
 echo "OK: $APP"

@@ -5,7 +5,9 @@
 use crate::core::Shared;
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket};
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::spawn;
 use std::time::{Duration, Instant};
@@ -193,10 +195,16 @@ impl Dec {
 
 // ---------------- 主控（Mac） ----------------
 
-pub struct Streamer { child: Child, pub sig: Vec<String> }
+pub struct Streamer {
+    child: Option<Child>,
+    /// Windows 主控：程序內的發送執行緒（drop 時停止）
+    #[cfg(windows)]
+    _win: Option<crate::winsend::Sender>,
+    pub sig: Vec<String>,
+}
 
 impl Drop for Streamer {
-    fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); }
+    fn drop(&mut self) { if let Some(c) = &mut self.child { let _ = c.kill(); let _ = c.wait(); } }
 }
 
 /// 開始把虛擬螢幕串流給 peer；side 是虛擬螢幕放在主螢幕的哪一邊
@@ -228,6 +236,15 @@ pub fn pretty_stat(s: &str) -> String {
 }
 
 pub fn start_stream(shared: &Shared, peer: &str, ip: std::net::IpAddr, w: i32, h: i32, side: &str, extra: &[String]) -> Option<Streamer> {
+    // Windows 主控：鏡像主螢幕，程序內擷取＋編碼（不需要 kvmesh-display）
+    #[cfg(windows)]
+    {
+        let _ = (w, h, side);
+        let s = crate::winsend::start(shared, peer, ip, extra)?;
+        return Some(Streamer { child: None, _win: Some(s), sig: extra.to_vec() });
+    }
+    #[cfg(not(windows))]
+    {
     let exe = std::env::current_exe().ok()?.with_file_name("kvmesh-display");
     if !exe.exists() { shared.log(t!("找不到 kvmesh-display（延伸螢幕只支援 Mac 主控）")); return None; }
     let mut child = Command::new(&exe)
@@ -255,5 +272,6 @@ pub fn start_stream(shared: &Shared, peer: &str, ip: std::net::IpAddr, w: i32, h
         sh.lock().display_stat = None;
         sh.repaint();
     });
-    Some(Streamer { child, sig: extra.to_vec() })
+    Some(Streamer { child: Some(child), sig: extra.to_vec() })
+    }
 }
