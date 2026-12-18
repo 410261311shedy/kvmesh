@@ -97,6 +97,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let (mut last_enc, mut last_stat, mut have) = (Instant::now() - idle, Instant::now(), false);
         let interval = Duration::from_secs_f64(1.0 / fps);
         let mut warned = false;
+        let mut nstat = 0u32;
         while !st.load(Ordering::SeqCst) {
             let tick = Instant::now();
             if dup.is_none() {
@@ -179,6 +180,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     s.frames, s.bytes as f64 * 8.0 / 1e6, rate / 1e6, e2e, s.rtt, s.loss, ew, eh);
                 *s = Stat { rtt: s.rtt, ..Default::default() };
                 drop(s);
+                nstat += 1;
+                if nstat % 10 == 1 { sh.log(format!("投屏統計 {name}：{line}")); }
                 sh.lock().display_stat = Some(line);
                 sh.repaint();
             }

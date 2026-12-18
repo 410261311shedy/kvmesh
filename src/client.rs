@@ -150,13 +150,21 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
         let (wr, sh) = (wr.clone(), shared.clone());
         std::thread::spawn(move || {
             let mut sent = (i32::MIN, i32::MIN);
+            let mut prev = plat::cursor();
+            let mut since: Option<std::time::Instant> = None;
             while GEN.load(Ordering::SeqCst) == my_gen {
                 std::thread::sleep(std::time::Duration::from_millis(30));
-                if sh.lock().active.as_deref() != Some("本機") { sent = (i32::MIN, i32::MIN); continue; }
                 let c = plat::cursor();
+                let moved = c != prev;
+                prev = c;
+                if sh.lock().active.as_deref() != Some("本機") { sent = (i32::MIN, i32::MIN); since = None; continue; }
+                // 剛被切進來的半秒內不回報：游標還停在舊位置，回報會把主控拉回去
+                let t = *since.get_or_insert_with(std::time::Instant::now);
+                if t.elapsed() < std::time::Duration::from_millis(500) { continue; }
                 let inj = *LAST_INJ.lock().unwrap();
                 let far = (c.0 - inj.0).abs() > 2 || (c.1 - inj.1).abs() > 2;
-                if far && c != sent {
+                // 只有本機游標真的在動、而且不是主控送來的位置，才算本機滑鼠
+                if moved && far && c != sent {
                     if send_msg(&mut wr.lock().unwrap(), &Msg::Cursor { x: c.0, y: c.1 }).is_err() { break; }
                     sent = c;
                     *LAST_INJ.lock().unwrap() = c;

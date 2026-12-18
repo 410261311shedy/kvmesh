@@ -104,7 +104,8 @@ pub fn start_receiver(shared: Shared) {
             let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
             if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
             if ty != 1 { continue; }
-            if !started { started = true; shared.log(t!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
+            // 新的串流（第一次、換了來源、或停過 3 秒以上）都記一筆
+            if !started || gap > Duration::from_secs(3) { started = true; shared.log(t!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
             if frame != cur {
                 if !parts.is_empty() && frame > cur { need_key = true; } // 上一格沒收齊：畫面壞了，要關鍵畫格
                 // 舊的封包就丟；但主控重開串流時編號會從頭算：關鍵畫格或停了一秒以上就當新串流
