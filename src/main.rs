@@ -19,6 +19,8 @@ mod amfenc;
 mod nvenc;
 #[cfg(windows)]
 mod nvenc_abi;
+#[cfg(windows)]
+mod encbench;
 mod fast;
 mod files;
 mod plat;
@@ -975,6 +977,13 @@ fn main() {
     #[cfg(windows)]
     {
         let a: Vec<String> = std::env::args().collect();
+        if let Some(i) = a.iter().position(|x| x == "--bench-enc") {
+            let g = |k: usize, d: usize| a.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(d);
+            plat::init();
+            let shared = Shared::new(load_config());
+            encbench::run(&shared, a.get(i + 1).map(|s| s.as_str()).unwrap_or("intel"), g(2, 600), g(3, 1920), g(4, 1080));
+            return;
+        }
         if let Some(i) = a.iter().position(|x| x == "--bench-cast") {
             let secs: u64 = a.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(15);
             let fps = a.get(i + 2).cloned().unwrap_or_else(|| "120".into());
