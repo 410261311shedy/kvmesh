@@ -157,7 +157,18 @@ pub fn watch_focus() {
         loop {
             std::thread::sleep(Duration::from_millis(100));
             let Some(e) = ENGINE.get() else { continue };
-            let viewing_here = { let e = e.lock().unwrap(); e.viewing.is_some() && e.active == e.viewing };
+            let (viewing_here, elsewhere) = { let e = e.lock().unwrap(); (e.viewing.is_some() && e.active == e.viewing, e.active.is_some()) };
+            // 三指往上滑（任務控制）：游標在別台（滑過邊緣過去的、遊戲模式鎖著的）就一律回到 Mac，
+            // 不然任務控制畫面什麼都點不到。取得畫面中則照下面的方式先交回本機、回來再鎖回去
+            if elsewhere && !viewing_here && plat::mission_control() {
+                let mut e = e.lock().unwrap();
+                e.shared.log("任務控制：游標回到本機");
+                if e.game() { e.set_game(false); }
+                if let Some(c) = e.active.as_ref().and_then(|a| e.clients.get(a)) { let _ = c.tx.send(Msg::Leave { to_ip: None }); }
+                let (x, y) = plat::cursor();
+                e.go_local(x, y);
+                continue;
+            }
             let away = crate::display::AWAY.load(SeqCst);
             if !viewing_here { if away { crate::display::AWAY.store(false, SeqCst); } continue; }
             // 在前面＝程式是前景、而且串流視窗真的佔滿眼前（不是在任務控制縮圖、也不是切到別的桌面）

@@ -362,9 +362,8 @@ pub fn notch() -> (f32, f32, f32) {
     }
 }
 
-/// 串流視窗是不是真的在眼前：在目前的桌面上、而且佔滿畫面。
-/// 任務控制（向上掃）時視窗會縮成縮圖；切到別的桌面時它不在畫面上。這兩種都算「不在眼前」。
-pub fn stream_visible() -> bool {
+/// 畫面上看得到的視窗：(程式 pid, 層級, 寬, 高)
+fn onscreen_windows() -> Vec<(i32, i32, f64, f64)> {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGWindowListCopyWindowInfo(opt: u32, rel: u32) -> Ref;
@@ -379,30 +378,43 @@ pub fn stream_visible() -> bool {
         fn CFRelease(r: Ref);
     }
     #[repr(C)] #[derive(Default)] struct CGRect { x: f64, y: f64, w: f64, h: f64 }
+    let mut out = Vec::new();
     unsafe {
         let key = |s: &[u8]| CFStringCreateWithCString(std::ptr::null_mut(), s.as_ptr() as *const i8, 0x08000100);
         let (kpid, klayer, kbounds) = (key(b"kCGWindowOwnerPID\0"), key(b"kCGWindowLayer\0"), key(b"kCGWindowBounds\0"));
-        let me = std::process::id() as i32;
-        let (sw, _) = screen_size();
         let list = CGWindowListCopyWindowInfo(1, 0); // 只列畫面上看得到的
-        let mut ok = false;
         if !list.is_null() {
             for i in 0..CFArrayGetCount(list) {
                 let d = CFArrayGetValueAtIndex(list, i);
-                let (mut pid, mut layer) = (0i32, -1i32);
+                let (mut pid, mut layer) = (0i32, 0i32);
                 let p = CFDictionaryGetValue(d, kpid);
-                if p.is_null() || !CFNumberGetValue(p, 3, &mut pid) || pid != me { continue; }
+                if !p.is_null() { CFNumberGetValue(p, 3, &mut pid); }
                 let l = CFDictionaryGetValue(d, klayer);
-                if l.is_null() || !CFNumberGetValue(l, 3, &mut layer) || layer != 0 { continue; }
+                if !l.is_null() { CFNumberGetValue(l, 3, &mut layer); }
                 let b = CFDictionaryGetValue(d, kbounds);
                 let mut r = CGRect::default();
-                if !b.is_null() && CGRectMakeWithDictionaryRepresentation(b, &mut r) && r.w >= sw as f64 * 0.9 { ok = true; break; }
+                if !b.is_null() { CGRectMakeWithDictionaryRepresentation(b, &mut r); }
+                out.push((pid, layer, r.w, r.h));
             }
             CFRelease(list);
         }
         for k in [kpid, klayer, kbounds] { CFRelease(k); }
-        ok
     }
+    out
+}
+
+/// 串流視窗是不是真的在眼前：在目前的桌面上、而且佔滿畫面。
+/// 任務控制（向上掃）時視窗會縮成縮圖；切到別的桌面時它不在畫面上。這兩種都算「不在眼前」。
+pub fn stream_visible() -> bool {
+    let me = std::process::id() as i32;
+    let (sw, _) = screen_size();
+    onscreen_windows().iter().any(|&(pid, layer, w, _)| pid == me && layer == 0 && w >= sw as f64 * 0.9)
+}
+
+/// 任務控制（三指往上滑）開著：系統會蓋一層全螢幕、層級 19 的視窗
+pub fn mission_control() -> bool {
+    let (sw, sh) = screen_size();
+    onscreen_windows().iter().any(|&(_, layer, w, h)| layer == 19 && w >= sw as f64 * 0.9 && h >= sh as f64 * 0.9)
 }
 
 /// 串流時：隱藏選單列和 Dock（只在 KVMesh 是前景程式時有效，切走就自動恢復）
