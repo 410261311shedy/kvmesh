@@ -62,6 +62,8 @@ unsafe fn run() {
     let _ = SetLayeredWindowAttributes(hwnd, KEY, 235, LWA_COLORKEY | LWA_ALPHA);
     HWND_NOW.store(hwnd.0 as isize, Ordering::SeqCst);
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    // 每半秒重新貼齊右上角並保持最上層：串流開始時螢幕解析度可能會切換（配合主控比例）
+    SetTimer(Some(hwnd), 1, 500, None);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
         let _ = TranslateMessage(&msg);
@@ -92,6 +94,11 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             SelectObject(dc, ob); SelectObject(dc, op);
             let _ = DeleteObject(fill.into()); let _ = DeleteObject(ring.into()); let _ = DeleteObject(x.into());
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), sw - SIZE - 16, 16, SIZE, SIZE, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             LRESULT(0)
         }
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),

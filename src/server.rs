@@ -484,7 +484,9 @@ impl Engine {
         if self.viewing.is_some() { self.end_view(); }
         self.viewing = Some(name.clone());
         self.remote_hidden = false;
-        self.shared.log(t!("取得畫面：{}（滑鼠鎖在它的畫面裡；按結束按鈕或 {} 回到本機）", name, self.shared.lock().cfg.hotkeys.home.label()));
+        // 先取出熱鍵名稱再記錄：同一行裡鎖兩次 shared 會卡死
+        let home = self.shared.lock().cfg.hotkeys.home.label();
+        self.shared.log(t!("取得畫面：{}（滑鼠鎖在它的畫面裡；按結束按鈕或 {} 回到本機）", name, home));
         // 從右邊進去、再把游標放到畫面正中央
         self.switch(name.clone(), (1, 0), 0.5);
         if let Some(c) = self.clients.get(&name) {
