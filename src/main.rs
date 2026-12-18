@@ -95,7 +95,7 @@ fn make_tray(ctx: egui::Context) -> Option<tray_icon::TrayIcon> {
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if e.id == show_id { show_window(&ctx); }
         else if e.id == master_id { server::become_master(); ctx.request_repaint(); }
-        else if e.id == quit_id { plat::set_game_accel(false); std::process::exit(0); }
+        else if e.id == quit_id { plat::set_game_accel(false); plat::net_boost_restore(); std::process::exit(0); }
     }));
     // 32×32 圖示：圓角方塊裡兩個小螢幕
     let n = 32usize;
@@ -460,6 +460,7 @@ impl App {
                             }
                         }
                         if ui.checkbox(&mut self.cfg.overlay_on, t!("效能浮層")).changed() { hud_changed = true; }
+                        if ui.checkbox(&mut self.cfg.game_fullnet, t!("全速網路")).changed() { hud_changed = true; }
                     });
                     cui.add_space(6.0);
                     cui.label(egui::RichText::new(t!("收合時顯示")).size(12.0).color(Color32::from_gray(160)));
@@ -939,6 +940,9 @@ impl App {
             });
             hint(ui, &t!("游標鎖在一台電腦，送原始相對移動、走最快的通道，FPS 遊戲可用。快捷鍵 {}", hk_game));
         });
+        section(ui, t!("全速網路"));
+        ui.checkbox(&mut self.cfg.game_fullnet, t!("遊戲模式時全速網路"));
+        hint(ui, t!("開遊戲模式時暫停 AirDrop 掃描（它每隔幾秒會讓 Wi-Fi 停約 0.1 秒），碼率只在真的掉包時才降。第一次會請你輸入 Mac 密碼，關掉遊戲模式就恢復。"));
         section(ui, t!("穿越鍵"));
         ui.horizontal(|ui| {
             let names = if cfg!(target_os = "macos") { ["Command", "Option", "Control", "Shift"] } else { ["Win", "Alt", "Ctrl", "Shift"] };

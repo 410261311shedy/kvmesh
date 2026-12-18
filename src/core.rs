@@ -94,6 +94,9 @@ pub struct Config {
     /// 遊戲模式時，按住這個修飾鍵把滑鼠推向邊緣才會換到相鄰的電腦：0 Command／Win、1 Option／Alt、2 Control、3 Shift
     #[serde(default)]
     pub cross_mod: u8,
+    /// 遊戲模式時全速網路（Mac：暫停 AirDrop 掃描，要輸入一次密碼）
+    #[serde(default)]
+    pub game_fullnet: bool,
     /// 關閉視窗時縮到托盤
     pub tray: bool,
     /// 開啟時不顯示視窗
@@ -201,6 +204,7 @@ impl Default for Config {
             overlay_on: true,
             overlay_pos: 1,
             cross_mod: 0,
+            game_fullnet: false,
             tray: true,
             start_hidden: false,
             display_peers: vec![],

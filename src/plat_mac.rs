@@ -490,6 +490,40 @@ pub fn cancel_local_drag() {
 /// 強制結束其他 KVMesh
 pub fn no_inherit<T>(_s: &T) {}
 
+/// UDP 封包標成最高優先（DSCP EF＝語音等級）：Wi-Fi 會用最優先的佇列送，不跟下載、同步排隊
+pub fn high_priority(s: &std::net::UdpSocket) {
+    use std::os::fd::AsRawFd;
+    extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, v: *const std::ffi::c_void, len: u32) -> i32; }
+    let tos: i32 = 0xB8;
+    // IPPROTO_IP＝0、IP_TOS＝3
+    unsafe { setsockopt(s.as_raw_fd(), 0, 3, &tos as *const i32 as *const _, 4); }
+}
+
+static AWDL_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 全速網路：暫停 AirDrop／接續互通的無線掃描（awdl0）。它會定期把 Wi-Fi 切去別的頻道，
+/// 串流每隔幾秒就停約 100 ms。要管理員權限：macOS 會跳出視窗請使用者輸入密碼
+pub fn net_boost(on: bool, log: impl Fn(String) + Send + 'static) {
+    if AWDL_DOWN.load(std::sync::atomic::Ordering::SeqCst) == on { return; }
+    AWDL_DOWN.store(on, std::sync::atomic::Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let cmd = format!("do shell script \"/sbin/ifconfig awdl0 {}\" with administrator privileges", if on { "down" } else { "up" });
+        let ok = std::process::Command::new("osascript").args(["-e", &cmd]).status().map_or(false, |s| s.success());
+        if ok { log(if on { "全速網路：已暫停 AirDrop 掃描（關掉遊戲模式就恢復）".into() } else { "全速網路：AirDrop 掃描已恢復".into() }); }
+        else {
+            AWDL_DOWN.store(!on, std::sync::atomic::Ordering::SeqCst);
+            log("全速網路：沒有取得管理員權限，AirDrop 掃描維持原狀".into());
+        }
+    });
+}
+
+/// 程式結束時：若還暫停著就恢復（不跳密碼視窗就做不到，所以只在有暫停時才問）
+pub fn net_boost_restore() {
+    if AWDL_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = std::process::Command::new("osascript").args(["-e", "do shell script \"/sbin/ifconfig awdl0 up\" with administrator privileges"]).status();
+    }
+}
+
 /// 把 App 帶到前景（從托盤打開時）
 pub fn show_main_window() {
     unsafe {

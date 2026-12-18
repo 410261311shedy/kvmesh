@@ -133,6 +133,7 @@ pub fn start_receiver(shared: Shared) {
         Err(e) => { shared.log(t!("延伸螢幕埠 {} 無法使用：{}", PORT, e)); return; }
     };
     crate::plat::no_inherit(&sock);
+    crate::plat::high_priority(&sock);
     let rx = Arc::new(Rx {
         frame: Mutex::new(std::collections::VecDeque::new()), last: Mutex::new(None), alive: Mutex::new(None),
         sock: sock.try_clone().unwrap(), from: Mutex::new(None), stat: Mutex::new((0, 0.0)), native: std::sync::atomic::AtomicBool::new(false),

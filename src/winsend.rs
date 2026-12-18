@@ -376,7 +376,9 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 // 延遲基準：這條連線目前看過的最低延遲（慢慢往上放，網路變慢時基準也會跟上）
                 if e2e > 0.0 { base_lat = base_lat.min(e2e) * 0.98 + e2e.min(base_lat * 1.5) * 0.02; }
                 // 偶爾掉一張不是壅塞（隨機掉包靠 FEC 和關鍵畫格處理）；一秒內掉 2 張以上才降碼率
-                let congested = s.loss >= 2 || (e2e > 0.0 && e2e > base_lat * 2.0 + 80.0);
+                // 遊戲模式：只有真的掉包才降碼率，延遲偶爾變大不降（畫質不被網路抖動壓低）
+                let game_now = sh.lock().game;
+                let congested = s.loss >= 2 || (!game_now && e2e > 0.0 && e2e > base_lat * 2.0 + 80.0);
                 // 碼率上限也看解析度：每個像素 0.4 位元（720p60 約 22 Mbps、1080p60 約 50、4K30 約 100）。
                 // 再高畫質幾乎看不出差別，但每張變很大，光送出一張就要十幾毫秒、把網路塞滿（720p 開 120 Mbps 時實測送一張 15～21 ms）
                 let ceil = if ew > 0 { rate.min((ew as f64 * eh as f64 * fps.min(60.0) * 0.4).max(4e6)) } else { rate };

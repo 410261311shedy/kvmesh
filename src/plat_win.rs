@@ -214,6 +214,11 @@ pub fn screen_scale() -> f64 { 1.0 }
 /// 更新率上限：Windows 主控不限制（0）
 pub fn refresh_hz() -> u32 { 0 }
 
+/// Windows 的封包優先權要靠 QoS 原則設定，程式裡設了也會被忽略
+pub fn high_priority(_s: &std::net::UdpSocket) {}
+pub fn net_boost(_on: bool, _log: impl Fn(String) + Send + 'static) {}
+pub fn net_boost_restore() {}
+
 /// 瀏海：Windows 沒有
 pub fn notch() -> (f32, f32, f32) { (0.0, 0.0, 0.0) }
 

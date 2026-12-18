@@ -254,6 +254,7 @@ pub fn init(shared: Shared) -> Result<(), String> {
     let me = shared.lock().cfg.name.clone();
     let udp = UdpSocket::bind(("0.0.0.0", 0)).map_err(|e| t!("UDP 失敗：{}", e))?;
     crate::plat::no_inherit(&udp);
+    crate::plat::high_priority(&udp);
     let eng: E = Arc::new(Mutex::new(Engine {
         shared: shared.clone(), me, size: plat::screen_size(), clients: HashMap::new(), connecting: HashSet::new(),
         active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), move_stat: crate::fast::MoveStat::new(), push: (0.0, 0.0), last_switch: Instant::now(), viewing: None, casting: None, remote_hidden: false,
@@ -716,6 +717,11 @@ impl Engine {
 
     fn set_game(&mut self, on: bool) {
         self.shared.lock().game = on;
+        // 全速網路（設定裡打開時）：遊戲模式開著就暫停 AirDrop 掃描
+        if self.shared.lock().cfg.game_fullnet || !on {
+            let sh = self.shared.clone();
+            plat::net_boost(on, move |m| sh.log(m));
+        }
         // 通知遊戲電腦顯示/關閉效能浮層
         if let Some(c) = self.active.as_ref().and_then(|a| self.clients.get(a)) { let _ = c.tx.send(Msg::GameMode { on }); }
         if !on { for c in self.clients.values() { let _ = c.tx.send(Msg::GameMode { on: false }); } }
