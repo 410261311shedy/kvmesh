@@ -292,7 +292,7 @@ impl App {
         let pointer = { let (x, y) = plat::cursor(); Some(egui::pos2(x as f32, y as f32)) };
         let settled = display::MENU_AT.lock().unwrap().map_or(true, |t| t.elapsed().as_millis() > 250);
         // 游標只是停在浮動列（面板沒展開）：一離開浮動列就回到對方畫面繼續操作
-        if is_master && display::MENU.load(SeqCst) && !display::PANEL.load(SeqCst) {
+        if is_master && display::MENU.load(SeqCst) && !display::PANEL.load(SeqCst) && !display::AWAY.load(SeqCst) {
             if let Some(p) = pointer { if settled && !display::on_pill(p.x, p.y) { server::resume_at(p.x, p.y); } }
             ctx.request_repaint();
             return;
@@ -1038,6 +1038,9 @@ fn main() {
     let shared = Shared::new(cfg);
     if preview { shared.lock().is_master = true; } // 預覽時當作主控，才看得到主控標識
     if killed > 0 { shared.log(t!("已結束 {} 個舊的 KVMesh", killed)); }
+    // 取得畫面時，串流視窗不在前面就把滑鼠交回 Mac（三指滑到別的桌面也能操作 Mac）
+    #[cfg(target_os = "macos")]
+    if !preview { server::watch_focus(); }
     if want_master {
         let sh = shared.clone();
         std::thread::spawn(move || {

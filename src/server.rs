@@ -145,6 +145,34 @@ pub fn view_now(name: &str) {
     if let Some(e) = ENGINE.get() { e.lock().unwrap().start_view(name.to_string()); }
 }
 
+/// 取得畫面時盯著串流視窗是否在前面：不在前面（滑到別的桌面、切程式）就把滑鼠鍵盤交回本機，
+/// 串流照常；回到串流視窗時再鎖回對方畫面。只要呼叫一次
+#[cfg(target_os = "macos")]
+pub fn watch_focus() {
+    std::thread::spawn(|| {
+        use std::sync::atomic::Ordering::SeqCst;
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let Some(e) = ENGINE.get() else { continue };
+            let viewing_here = { let e = e.lock().unwrap(); e.viewing.is_some() && e.active == e.viewing };
+            let away = crate::display::AWAY.load(SeqCst);
+            if !viewing_here { if away { crate::display::AWAY.store(false, SeqCst); } continue; }
+            let front = plat::app_active();
+            if !front && !away {
+                crate::display::AWAY.store(true, SeqCst);
+                let mut e = e.lock().unwrap();
+                e.shared.log("取得畫面：串流視窗不在前面，滑鼠鍵盤先交回本機");
+                e.set_menu(true);
+            } else if front && away {
+                crate::display::AWAY.store(false, SeqCst);
+                let (x, y) = plat::cursor();
+                { e.lock().unwrap().shared.log("取得畫面：回到串流視窗，滑鼠鎖回對方畫面"); }
+                resume_at(x as f32, y as f32);
+            }
+        }
+    });
+}
+
 /// 結束取得畫面：停串流、游標回本機正中央
 pub fn end_view() {
     if let Some(e) = ENGINE.get() { e.lock().unwrap().end_view(); }

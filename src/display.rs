@@ -64,6 +64,9 @@ fn fec_recover(parts: &mut std::collections::HashMap<u16, Vec<u8>>, parities: &s
     got
 }
 
+/// 串流視窗不在前面（三指滑到別的桌面、切到別的程式）：滑鼠鍵盤暫時交回本機，回來再鎖回去
+pub static AWAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 串流選單開著（主控端：暫停把鍵鼠送到對方，游標回到本機可以點選單）
 pub static MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 選單面板展開中（MENU 開著但面板沒展開 = 游標只是停在浮動列上）

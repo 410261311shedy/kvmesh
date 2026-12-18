@@ -339,6 +339,16 @@ pub fn no_app_nap() {
     }
 }
 
+/// KVMesh 是不是目前的前景程式（三指滑到別的桌面、點了別的程式時會變成 false）
+pub fn app_active() -> bool {
+    unsafe {
+        let send_id: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_bool: extern "C" fn(Ref, Ref) -> bool = std::mem::transmute(objc_msgSend as *const ());
+        let app = send_id(objc_getClass(c"NSRunningApplication".as_ptr()), sel_registerName(c"currentApplication".as_ptr()));
+        send_bool(app, sel_registerName(c"isActive".as_ptr()))
+    }
+}
+
 /// 剪貼簿變更序號（直接呼叫 NSPasteboard，夠快可以每 250ms 輪詢）
 pub fn clip_seq() -> u64 {
     unsafe {

@@ -145,6 +145,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let mut no_cursor_gpu_failed = false;
         // AMF 直接編碼失敗過：這次串流改用 Media Foundation
         let mut amf_failed = false;
+        // 實際張數比設定少時，給編碼器的碼率要放大幾倍（見每秒統計）
+        let mut per_frame = 1.0f64;
         while !st.load(Ordering::SeqCst) {
             let tick = Instant::now();
             stat.lock().unwrap().loops += 1;
@@ -362,13 +364,17 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 if congested { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
                 else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
                 pace_rate.store(cur_rate as u64, Ordering::Relaxed);
-                if let Some(Enc::Amf(e)) = &mut enc { e.set_rate(cur_rate as u32); enc_rate = cur_rate; }
-                if let Some(Enc::Nv(e)) = &mut enc { e.set_rate(cur_rate as u32); enc_rate = cur_rate; }
+                // 編碼器以為每秒 fps 張，會把碼率平均分給每張；實際張數少（例如 4K 螢幕只有 30 Hz）時
+                // 每張分到的太少、整體只用到一小部分碼率。照實際張數放大給編碼器的碼率（畫面在動時才算）
+                if s.frames >= 10 { per_frame = (fps / s.frames as f64).clamp(1.0, 4.0); }
+                let eff = cur_rate * per_frame;
+                if let Some(Enc::Amf(e)) = &mut enc { e.set_rate(eff as u32); enc_rate = cur_rate; }
+                if let Some(Enc::Nv(e)) = &mut enc { e.set_rate(eff as u32); enc_rate = cur_rate; }
                 if let Some(Enc::Hw(e)) = &enc {
                     // 有些硬體編碼器（NVIDIA）串流中改碼率不會生效：差距大就重建編碼器
                     let far = cur_rate / enc_rate > 2.0 || enc_rate / cur_rate > 2.0;
                     if far && last_rebuild.elapsed() > Duration::from_secs(10) { enc = None; enc_rate = cur_rate; last_rebuild = Instant::now(); }
-                    else { e.set_rate(cur_rate as u32); }
+                    else { e.set_rate(eff as u32); }
                 }
                 let n = s.frames.max(1) as f64;
                 use std::sync::atomic::Ordering::Relaxed as R;
