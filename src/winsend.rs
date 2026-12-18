@@ -322,8 +322,10 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     else { e.set_rate(cur_rate as u32); }
                 }
                 let n = s.frames.max(1) as f64;
-                let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={}",
-                    s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops);
+                use std::sync::atomic::Ordering::Relaxed as R;
+                let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={} win={:.1} pin={:.1} wrap={:.1} wout={:.1} fly={}",
+                    s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops,
+                    crate::mfenc::T_WAIT_IN.load(R) as f64 / 1000.0, crate::mfenc::T_PIN.load(R) as f64 / 1000.0, crate::mfenc::T_WRAP.load(R) as f64 / 1000.0, crate::mfenc::T_WAIT_OUT.load(R) as f64 / 1000.0, crate::mfenc::IN_FLIGHT.load(R));
                 *s = Stat { rtt: s.rtt, ..Default::default() };
                 drop(s);
                 nstat += 1;

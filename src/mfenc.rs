@@ -11,6 +11,13 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Foundation::RECT;
 
+/// 編碼時間拆解（微秒，最近一次）：等編碼器要輸入、等輸出、管線裡的張數
+pub static T_WAIT_IN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_WAIT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_PIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static T_WRAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct MfEncoder {
     mft: IMFTransform,
     ev: IMFMediaEventGenerator,
@@ -139,6 +146,8 @@ impl MfEncoder {
                 let _ = a.SetValue(&CODECAPI_AVLowLatencyMode, &var_bool(true));
                 let _ = a.SetValue(&CODECAPI_AVEncCommonRateControlMode, &var_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
                 let _ = a.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0));
+                // 速度優先（0＝最快）：串流要的是每張都快，不是每張都最省位元
+                let _ = a.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &var_u32(0));
             }
             let size = ((w as u64) << 32) | h as u64;
             let rate = ((fps as u64) << 32) | 1;
@@ -240,10 +249,12 @@ impl MfEncoder {
     /// 送一張顯示卡上的 NV12 紋理（GPU 模式）
     pub fn encode_tex(&mut self, tex: &ID3D11Texture2D) -> windows::core::Result<Option<(Vec<u8>, bool)>> {
         unsafe {
+            let tw = std::time::Instant::now();
             let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
             if let Ok(b2) = buf.cast::<IMF2DBuffer>() { buf.SetCurrentLength(b2.GetContiguousLength()?)?; }
             let s = MFCreateSample()?;
             s.AddBuffer(&buf)?;
+            T_WRAP.store(tw.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             self.run(s)
         }
     }
@@ -269,17 +280,21 @@ impl MfEncoder {
             while self.pump(false)? {}
             // 等編碼器要輸入（最多 100ms，避免卡死）
             let t0 = std::time::Instant::now();
+            let tin = std::time::Instant::now();
             while self.need_input == 0 {
                 if !self.pump(false)? {
                     if t0.elapsed() > std::time::Duration::from_millis(100) { return Ok(self.out.pop()); }
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 }
             }
+            T_WAIT_IN.store(tin.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             let dur = 10_000_000i64 / self.fps as i64;
             s.SetSampleTime(self.n * dur)?;
             s.SetSampleDuration(dur)?;
             self.n += 1;
+            let tp = std::time::Instant::now();
             self.mft.ProcessInput(0, &s, 0)?;
+            T_PIN.store(tp.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             self.need_input -= 1;
             // 管線：同時最多 2 張在編碼器裡。編碼一張要 20 ms 時（內顯同時在跑遊戲），
             // 不等它編完就先去擷取下一張，每秒張數才不會被編碼時間卡住。
@@ -294,6 +309,8 @@ impl MfEncoder {
                 if !self.pump(false)? { std::thread::sleep(std::time::Duration::from_micros(200)); }
             }
             while self.pump(false)? {}
+            T_WAIT_OUT.store(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            IN_FLIGHT.store((self.n - self.outs).max(0) as u64, std::sync::atomic::Ordering::Relaxed);
             if self.out.is_empty() { return Ok(None); }
             // 一次可能有多張：合併送出，關鍵畫格旗標取任一
             let mut data = Vec::new();

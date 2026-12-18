@@ -271,6 +271,10 @@ pub enum Msg {
     /// 主控要被控端把畫面串流過來（取得畫面）；args 同 stream_args
     CastStart { args: Vec<String> },
     CastStop,
+    /// 被控端回報：游標被隱藏／鎖住了（FPS 遊戲），主控改送相對移動、不畫游標
+    CursorHidden { hidden: bool },
+    /// 被控端的浮動結束按鈕被點了：結束這次取得畫面
+    ViewExit,
 }
 
 pub fn send_msg(s: &mut TcpStream, m: &Msg) -> std::io::Result<()> {

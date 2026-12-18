@@ -64,6 +64,12 @@ struct Engine {
     enabled: bool,
     /// 延伸螢幕串流（每台一個）
     streams: HashMap<String, crate::display::Streamer>,
+    /// 正在取得畫面的電腦（右鍵「取得畫面」發起，結束前滑鼠鎖在它的畫面裡）
+    viewing: Option<String>,
+    /// 目前正在串流過來的電腦
+    casting: Option<String>,
+    /// 取得畫面中，對方的游標被遊戲藏起來／鎖住了：送相對移動、不畫游標
+    remote_hidden: bool,
 }
 
 type E = Arc<Mutex<Engine>>;
@@ -119,7 +125,7 @@ pub fn view_cursor() -> Option<(f32, f32)> {
     let e = ENGINE.get()?.try_lock().ok()?;
     let a = e.active.as_ref()?;
     if crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) { return None; }
-    if !e.shared.lock().cfg.view_peers.contains(a) { return None; }
+    if e.viewing.as_ref() != Some(a) || e.remote_hidden { return None; }
     let c = e.clients.get(a)?;
     Some(crate::display::to_local(e.vx, e.vy, c.w as f64, c.h as f64))
 }
@@ -134,15 +140,18 @@ pub fn recast() {
     }
 }
 
-/// 串流選單「停止取得畫面」：介面已經把它從清單拿掉，這裡停掉串流
-pub fn stop_view(name: &str) {
-    if let Some(e) = ENGINE.get() {
-        let mut e = e.lock().unwrap();
-        crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(c) = e.clients.get(name) { let _ = c.tx.send(Msg::CastStop); }
-        e.set_menu(false);
-    }
+/// 右鍵「取得畫面」：請這台串流過來，游標進到它畫面正中央並鎖在裡面
+pub fn view_now(name: &str) {
+    if let Some(e) = ENGINE.get() { e.lock().unwrap().start_view(name.to_string()); }
 }
+
+/// 結束取得畫面：停串流、游標回本機正中央
+pub fn end_view() {
+    if let Some(e) = ENGINE.get() { e.lock().unwrap().end_view(); }
+}
+
+/// 目前正在取得哪台的畫面
+pub fn viewing() -> Option<String> { ENGINE.get()?.try_lock().ok()?.viewing.clone() }
 
 /// 主控端介面上的遊戲模式開關：只在游標位於其他電腦時有效
 pub fn set_game_from_ui(on: bool) {
@@ -198,7 +207,7 @@ pub fn init(shared: Shared) -> Result<(), String> {
     crate::plat::no_inherit(&udp);
     let eng: E = Arc::new(Mutex::new(Engine {
         shared: shared.clone(), me, size: plat::screen_size(), clients: HashMap::new(), connecting: HashSet::new(),
-        active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), last_switch: Instant::now(),
+        active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), last_switch: Instant::now(), viewing: None, casting: None, remote_hidden: false,
         udp: udp.try_clone().unwrap(), seq: 0, enabled: false, streams: HashMap::new(),
     }));
     let _ = ENGINE.set(eng.clone());
@@ -331,6 +340,18 @@ fn connect(eng: E, name: String, ip: IpAddr) {
                     if let Some(c) = e.clients.get(&name2) { let (ox, oy) = (c.ox, c.oy); e.vx = (x - ox) as f64; e.vy = (y - oy) as f64; }
                 }
             }
+            Ok(Msg::CursorHidden { hidden }) => {
+                let mut e = eng.lock().unwrap();
+                if e.viewing.as_deref() == Some(name2.as_str()) && e.remote_hidden != hidden {
+                    e.remote_hidden = hidden;
+                    e.shared.log(if hidden { t!("{} 的游標被遊戲鎖住：改送相對移動", name2) } else { t!("{} 的游標恢復：改回絕對位置", name2) });
+                    e.shared.repaint();
+                }
+            }
+            Ok(Msg::ViewExit) => {
+                let mut e = eng.lock().unwrap();
+                if e.viewing.as_deref() == Some(name2.as_str()) { e.end_view(); }
+            }
             Ok(Msg::GameMode { on }) => {
                 let mut e = eng.lock().unwrap();
                 if !on || e.active.as_deref() == Some(name2.as_str()) { e.set_game(on); }
@@ -457,24 +478,56 @@ impl Engine {
         self.shared.repaint();
     }
 
-    /// 取得畫面：游標進入設定好的電腦就請它串流過來，離開就停
+    fn start_view(&mut self, name: String) {
+        if !self.enabled || !self.clients.contains_key(&name) || name == self.me { return; }
+        if self.viewing.as_ref() == Some(&name) { return; }
+        if self.viewing.is_some() { self.end_view(); }
+        self.viewing = Some(name.clone());
+        self.remote_hidden = false;
+        self.shared.log(t!("取得畫面：{}（滑鼠鎖在它的畫面裡；按結束按鈕或 {} 回到本機）", name, self.shared.lock().cfg.hotkeys.home.label()));
+        // 從右邊進去、再把游標放到畫面正中央
+        self.switch(name.clone(), (1, 0), 0.5);
+        if let Some(c) = self.clients.get(&name) {
+            let (w, h, ox, oy) = (c.w as f64, c.h as f64, c.ox, c.oy);
+            let (x, y) = snap(&c.mons, w / 2.0, h / 2.0);
+            self.vx = x; self.vy = y;
+            self.fast(&name, Msg::Pos { x: x as i32 + ox, y: y as i32 + oy });
+        }
+    }
+
+    fn end_view(&mut self) {
+        let Some(n) = self.viewing.take() else { return };
+        self.shared.log(t!("結束取得畫面：{}", n));
+        if self.active.as_ref() == Some(&n) {
+            if let Some(c) = self.clients.get(&n) { let _ = c.tx.send(Msg::Leave { to_ip: None }); }
+            if self.game() { self.set_game(false); }
+            let (w, h) = self.size;
+            self.go_local(w / 2, h / 2);
+        } else {
+            self.cast_follow(Some(n), None);
+        }
+    }
+
+    /// 取得畫面的串流：只有 viewing 那台、游標在它身上時才串流
     fn cast_follow(&mut self, old: Option<String>, new: Option<String>) {
-        if old == new { return; }
-        let (view, args) = {
+        let args = {
             let st = self.shared.lock();
-            (st.cfg.view_peers.clone(), crate::display::stream_args(&st.cfg, self.size.0, self.size.1))
+            crate::display::stream_args(&st.cfg, self.size.0, self.size.1)
         };
         // 告訴對方本機螢幕大小，讓它切成一樣的比例（全螢幕不留黑邊）
         let mut args = args;
         args.extend(["--fit".into(), self.size.0.to_string(), self.size.1.to_string(), "--nocursor".into()]);
-        if let Some(o) = old.filter(|o| view.contains(o)) {
+        if old.is_some() && self.casting == old {
             crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(c) = self.clients.get(&o) { let _ = c.tx.send(Msg::CastStop); }
+            if let Some(c) = old.as_ref().and_then(|o| self.clients.get(o)) { let _ = c.tx.send(Msg::CastStop); }
+            self.casting = None;
+            self.remote_hidden = false;
             self.shared.repaint();
         }
-        if let Some(n) = new.filter(|n| view.contains(n)) {
+        if let Some(n) = new.filter(|n| self.viewing.as_ref() == Some(n)) {
             crate::display::HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
             if let Some(c) = self.clients.get(&n) { let _ = c.tx.send(Msg::CastStart { args }); }
+            self.casting = Some(n);
             self.shared.repaint();
         }
     }
@@ -503,7 +556,11 @@ impl Engine {
     fn go_local(&mut self, x: i32, y: i32) {
         crate::display::MENU.store(false, std::sync::atomic::Ordering::SeqCst);
         let old = self.active.take();
-        self.cast_follow(old, None);
+        let c = self.casting.clone();
+        self.cast_follow(c, None);
+        let _ = old;
+        // 回到本機＝這次取得畫面結束
+        if self.viewing.take().is_some() { self.shared.log(t!("結束取得畫面")); }
         self.active = None;
         plat::set_game_accel(false);
         plat::set_remote(false);
@@ -522,7 +579,7 @@ impl Engine {
             _ => (frac * w as f64, (h - 2) as f64),
         };
         let to_ip = self.clients.get(&to).map(|c| c.ip);
-        if to != self.me { let old = self.active.clone(); self.cast_follow(old, Some(to.clone())); }
+        if to != self.me { let old = self.casting.clone(); self.cast_follow(old, Some(to.clone())); }
         self.shared.log(t!("切換 {} → {}：進入點 ({}, {})，對方螢幕 {}×{}",
             self.active.clone().unwrap_or_else(|| self.me.clone()), to, format!("{x:.0}"), format!("{y:.0}"), w, h));
         // 離開舊畫面：帶走剪貼簿與檔案
@@ -622,7 +679,7 @@ impl Engine {
             }
             // 串流選單：Ctrl+Alt+S（M 已經是搶主控）（游標在取得畫面的電腦上時）
             if down && vk == 0x53 && ctrl && alt && !shift && !meta {
-                let viewing = self.active.as_ref().map_or(false, |a| self.shared.lock().cfg.view_peers.contains(a));
+                let viewing = self.active.is_some() && self.active == self.viewing;
                 if viewing || crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) {
                     let open = !crate::display::PANEL.load(std::sync::atomic::Ordering::SeqCst);
                     if open {
@@ -687,18 +744,22 @@ impl Engine {
         match ev {
             Ev::Move { dx, dy, .. } => {
                 if dx == 0 && dy == 0 { return true; }
-                if game {
+                let locked = self.viewing.as_ref() == Some(&cur);
+                // 遊戲模式，或取得畫面中對方的游標被遊戲藏起來（FPS）：送原始相對移動
+                if game || (locked && self.remote_hidden) {
                     plat::set_game_accel(true);
                     self.fast(&cur, Msg::Rel { dx, dy });
                     return true;
                 }
+                plat::set_game_accel(false);
                 let (px, py) = (self.vx, self.vy);
                 self.vx += dx as f64;
                 self.vy += dy as f64;
                 let d = if self.vx < 0.0 { Some((-1, 0)) } else if self.vx >= cw { Some((1, 0)) }
                     else if self.vy < 0.0 { Some((0, -1)) } else if self.vy >= ch { Some((0, 1)) } else { None };
                 if let Some(d) = d {
-                    if let Some(n) = self.neighbor(&cur, d) {
+                    // 取得畫面中：滑鼠鎖在這台的畫面裡，碰到邊緣不切到別台
+                    if let Some(n) = self.neighbor(&cur, d).filter(|_| !locked) {
                         let frac = if d.0 != 0 { self.vy / ch } else { self.vx / cw };
                         self.switch(n, d, frac.clamp(0.0, 1.0));
                         return true;
@@ -716,7 +777,7 @@ impl Engine {
                 let (x, y) = (self.vx as i32 + ox, self.vy as i32 + oy);
                 self.fast(&cur, Msg::Pos { x, y });
                 // 取得畫面中，游標碰到上緣的浮動列：交回本機游標，讓浮動列可以直接點（像 Parsec）
-                if self.shared.lock().cfg.view_peers.contains(&cur) {
+                if locked {
                     let (lx, ly) = crate::display::to_local(self.vx, self.vy, cw, ch);
                     if crate::display::on_pill(lx, ly) {
                         self.set_menu(true);

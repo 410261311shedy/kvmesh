@@ -20,6 +20,8 @@ mod plat;
 mod plat_mac;
 #[cfg(windows)]
 mod plat_win;
+#[cfg(windows)]
+mod overlay_win;
 mod server;
 
 use crate::core::*;
@@ -175,6 +177,8 @@ impl App {
             self.disp_full = on;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+            // 串流畫面要在最前面：被別的視窗蓋住時 macOS 會停止更新它，畫面就卡住
+            if on { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!on));
             if !on { self.disp_tex = None; }
         }
@@ -339,11 +343,8 @@ impl App {
             let (w, h) = plat::screen_size();
             server::leave_to_local(w / 2, h / 2);
         } else if stop {
-            if let Some(p) = &peer {
-                self.cfg.view_peers.retain(|v| v != p);
-                self.commit();
-                server::stop_view(p);
-            }
+            let _ = &peer;
+            server::end_view();
         } else if close {
             if is_master {
                 match pointer { Some(p) => server::resume_at(p.x, p.y), None => server::stream_menu(false) }
@@ -461,9 +462,11 @@ impl App {
                         if is_disp { self.cfg.display_peers.push(n.clone()); self.cfg.game_peers.retain(|g| g != n); } else { self.cfg.display_peers.retain(|g| g != n); }
                         ui.close();
                     }
-                    let mut is_view = self.cfg.view_peers.contains(n);
-                    if ui.checkbox(&mut is_view, t!("取得畫面（游標進入時在這台全螢幕顯示它的畫面）")).changed() {
-                        if is_view { self.cfg.view_peers.push(n.clone()); self.cfg.display_peers.retain(|g| g != n); } else { self.cfg.view_peers.retain(|g| g != n); }
+                    // 取得畫面是一次性的動作：按下去就開始，結束按鈕或熱鍵結束
+                    if server::viewing().as_ref() == Some(n) {
+                        if ui.button(t!("結束取得畫面")).clicked() { server::end_view(); ui.close(); }
+                    } else if ui.add_enabled(online, egui::Button::new(t!("取得畫面（串流過來，滑鼠鎖在它的畫面裡）"))).clicked() {
+                        server::view_now(n);
                         ui.close();
                     }
                     if ui.checkbox(&mut is_game, t!("遊戲電腦（游標進入後自動鎖定）")).changed() {
@@ -473,7 +476,7 @@ impl App {
                     if !online && ui.button(t!("從佈局移除")).clicked() { remove = Some(n.clone()); ui.close(); }
                 });
                 if self.cfg.display_peers.contains(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, t!("延伸螢幕"), FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
-                if self.cfg.view_peers.contains(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, t!("取得畫面"), FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
+                if server::viewing().as_ref() == Some(n) { painter.text(rect.left_top() + Vec2::new(6.0, 6.0), Align2::LEFT_TOP, t!("取得畫面中"), FontId::proportional(10.0), Color32::from_rgb(140, 200, 255)); }
                 if is_game { painter.text(rect.right_top() + Vec2::new(-6.0, 6.0), Align2::RIGHT_TOP, t!("遊戲"), FontId::proportional(10.0), Color32::from_rgb(255, 210, 120)); }
             }
         }

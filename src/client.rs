@@ -85,7 +85,7 @@ pub fn start(shared: Shared) -> Result<(), String> {
                 sh.repaint();
                 if let Ok(mut i) = inj.lock() { i.release_all(); }
                 #[cfg(windows)]
-                { *CAST.lock().unwrap() = None; } // 主控斷線：停止串流
+                { *CAST.lock().unwrap() = None; crate::overlay_win::hide(); } // 主控斷線：停止串流
             });
         }
     });
@@ -187,13 +187,30 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
                 {
                     let mut c = CAST.lock().unwrap();
                     if c.is_none() { *c = crate::winsend::start(shared, "主控", ip, &args); }
+                    drop(c);
+                    // 浮動結束按鈕：點了就請主控結束取得畫面
+                    let w2 = wr.clone();
+                    crate::overlay_win::show(Box::new(move || { let _ = send_msg(&mut w2.lock().unwrap(), &Msg::ViewExit); }));
+                    // 回報游標有沒有被遊戲藏起來（變了才送）
+                    let (w3, g) = (wr.clone(), my_gen);
+                    std::thread::spawn(move || {
+                        let mut last = None;
+                        while GEN.load(Ordering::SeqCst) == g && CAST.lock().unwrap().is_some() {
+                            let h = crate::overlay_win::cursor_hidden();
+                            if last != Some(h) {
+                                if send_msg(&mut w3.lock().unwrap(), &Msg::CursorHidden { hidden: h }).is_err() { break; }
+                                last = Some(h);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    });
                 }
                 #[cfg(not(windows))]
                 { let _ = args; shared.log(t!("這台還不能送出畫面（取得畫面目前只支援 Windows）")); }
             }
             Msg::CastStop => {
                 #[cfg(windows)]
-                { *CAST.lock().unwrap() = None; }
+                { *CAST.lock().unwrap() = None; crate::overlay_win::hide(); }
             }
             Msg::Stats { rtt } => { shared.lock().perf.rtt = rtt; }
             Msg::Layout { layout } => {
