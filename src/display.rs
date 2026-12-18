@@ -45,31 +45,21 @@ pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 
 /// 這台主動停止顯示（取得畫面時游標離開對方）：串流還在也不顯示，等下次 CastStart
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// 前向錯誤更正：每幾個資料封包配一個同位封包
-pub const FEC_G: usize = 8;
-const FEC_CHUNK: usize = 1180;
-
-/// 把一個資料封包疊進同位封包：前 2 位元組是長度的 XOR，後面是內容的 XOR（短的補 0）
-pub fn fec_add(parity: &mut [u8], part: &[u8]) {
-    let l = (part.len() as u16).to_le_bytes();
-    parity[0] ^= l[0]; parity[1] ^= l[1];
-    for (p, b) in parity[2..].iter_mut().zip(part) { *p ^= *b; }
-}
-
-/// 這一組剛好缺一包、而且有同位封包：把缺的那包算回來
+/// 前向錯誤更正（Reed-Solomon，見 fec.rs）：一張畫格的封包每 fec::GROUP 個一組，每組配幾個同位封包（type 7，idx = 組號<<8 | 第幾個）。
+/// 某組缺的資料封包數 ≤ 收到的同位封包數：補回來
 fn fec_recover(parts: &mut std::collections::HashMap<u16, Vec<u8>>, parities: &std::collections::HashMap<u16, Vec<u8>>, cnt: u16) -> bool {
+    let g = crate::fec::GROUP;
     let mut got = false;
-    for (&grp, par) in parities {
-        let s = grp as usize * FEC_G;
-        let e = (s + FEC_G).min(cnt as usize);
-        let missing: Vec<usize> = (s..e).filter(|i| !parts.contains_key(&(*i as u16))).collect();
-        if missing.len() != 1 || par.len() < 2 { continue; }
-        let mut acc = par.clone();
-        acc.resize(2 + FEC_CHUNK, 0);
-        for i in s..e { if let Some(p) = parts.get(&(i as u16)) { fec_add(&mut acc, p); } }
-        let len = (u16::from_le_bytes([acc[0], acc[1]]) as usize).min(FEC_CHUNK);
-        parts.insert(missing[0] as u16, acc[2..2 + len].to_vec());
-        got = true;
+    for b in 0..(cnt as usize).div_ceil(g) {
+        let (s, e) = (b * g, ((b + 1) * g).min(cnt as usize));
+        if (s..e).all(|i| parts.contains_key(&(i as u16))) { continue; }
+        let m = crate::fec::parity_count(e - s);
+        let par: Vec<Option<Vec<u8>>> = (0..m).map(|j| parities.get(&(((b << 8) | j) as u16)).cloned()).collect();
+        let mut d: Vec<Option<Vec<u8>>> = (s..e).map(|i| parts.get(&(i as u16)).cloned()).collect();
+        if crate::fec::recover(&mut d, &par) {
+            for (k, v) in d.into_iter().enumerate() { parts.entry((s + k) as u16).or_insert_with(|| v.unwrap()); }
+            got = true;
+        }
     }
     got
 }
@@ -167,7 +157,7 @@ pub fn start_receiver(shared: Shared) {
             let c = u16::from_le_bytes(buf[10..12].try_into().unwrap());
             let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
             if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
-            if ty != 1 && ty != 6 { continue; }
+            if ty != 1 && ty != 7 { continue; }
             // 新的串流（第一次、換了來源、或停過 3 秒以上）都記一筆
             if !started || gap > Duration::from_secs(3) { started = true; shared.log(t!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
             if frame != cur {
@@ -178,7 +168,7 @@ pub fn start_receiver(shared: Shared) {
                 cur = frame; parts.clear(); parities.clear(); done = false; cnt = c; key = buf[3] & 1 != 0; ts = t;
             }
             if done { continue; }
-            if ty == 6 { parities.insert(idx, buf[20..n].to_vec()); } else { parts.insert(idx, buf[20..n].to_vec()); }
+            if ty == 7 { parities.insert(idx, buf[20..n].to_vec()); } else { parts.insert(idx, buf[20..n].to_vec()); }
             if parts.len() < cnt as usize {
                 if !fec_recover(&mut parts, &parities, cnt) || parts.len() < cnt as usize { continue; }
                 n_fixed += 1;

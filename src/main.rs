@@ -5,6 +5,7 @@ mod i18n_table;
 mod client;
 mod core;
 mod display;
+mod fec;
 #[cfg(windows)]
 mod mfdec;
 #[cfg(windows)]

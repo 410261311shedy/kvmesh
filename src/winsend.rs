@@ -388,39 +388,38 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
     Some(Sender { stop })
 }
 
-/// 分片送出，並以 3 倍碼率的速度平滑送，避免大的關鍵畫格瞬間塞爆網路
+/// 分片送出，並以 3 倍碼率的速度平滑送，避免大的關鍵畫格瞬間塞爆網路。
+/// 前向錯誤更正（Reed-Solomon）：每 fec::GROUP 個資料封包一組，組後面送約 25% 的同位封包（type 7）。
+/// 一組裡掉的封包數不超過同位封包數，收端就能自己補回來，不用等關鍵畫格
 fn send_frame(sock: &UdpSocket, data: &[u8], fno: u32, key: bool, ts: u64, rate: f64) {
     const CHUNK: usize = 1180;
-    let cnt = data.len().div_ceil(CHUNK);
-    let pace = (CHUNK * 8) as f64 / (rate * 3.0) * crate::display::FEC_G as f64 / (crate::display::FEC_G + 1) as f64;
+    let g = crate::fec::GROUP;
+    let parts: Vec<&[u8]> = data.chunks(CHUNK).collect();
+    let cnt = parts.len();
+    let total: usize = parts.chunks(g).map(|b| b.len() + crate::fec::parity_count(b.len())).sum();
+    // 3 倍碼率的速度送完全部（含同位封包）
+    let pace = (CHUNK * 8) as f64 / (rate * 3.0) * cnt as f64 / total.max(1) as f64;
     let t0 = Instant::now();
-    let mut pkt = Vec::with_capacity(20 + CHUNK);
-    // 前向錯誤更正：每 FEC_G 個封包後面多送一個同位封包（type 6，idx = 組號）。
-    // 同一組掉一個封包，收端可以自己補回來，不用等關鍵畫格（網路掉一包畫面就卡一秒的主因）
-    let g = crate::display::FEC_G;
-    let mut parity = vec![0u8; 2 + CHUNK];
+    let mut pkt = Vec::with_capacity(22 + CHUNK);
     let mut sent = 0usize;
-    let pace_wait = |n: usize| {
-        let due = Duration::from_secs_f64(n as f64 * pace);
+    let send = |pkt: &[u8], sent: &mut usize| {
+        let _ = sock.send(pkt);
+        *sent += 1;
+        let due = Duration::from_secs_f64(*sent as f64 * pace);
         if let Some(wait) = due.checked_sub(t0.elapsed()) { if wait > Duration::from_micros(200) { std::thread::sleep(wait); } }
     };
-    for (i, part) in data.chunks(CHUNK).enumerate() {
-        pkt.clear();
-        pkt.extend_from_slice(&header(1, key as u8, fno, i as u16, cnt as u16, ts));
-        pkt.extend_from_slice(part);
-        let _ = sock.send(&pkt);
-        sent += 1;
-        pace_wait(sent);
-        crate::display::fec_add(&mut parity, part);
-        // 一組滿了或最後一包：送出這組的同位封包（只有一包的畫格，同位封包就等於多送一份副本）
-        if (i + 1) % g == 0 || i + 1 == cnt {
+    for (b, blk) in parts.chunks(g).enumerate() {
+        for (k, part) in blk.iter().enumerate() {
             pkt.clear();
-            pkt.extend_from_slice(&header(6, key as u8, fno, (i / g) as u16, cnt as u16, ts));
-            pkt.extend_from_slice(&parity);
-            let _ = sock.send(&pkt);
-            sent += 1;
-            pace_wait(sent);
-            parity.iter_mut().for_each(|b| *b = 0);
+            pkt.extend_from_slice(&header(1, key as u8, fno, (b * g + k) as u16, cnt as u16, ts));
+            pkt.extend_from_slice(part);
+            send(&pkt, &mut sent);
+        }
+        for (j, par) in crate::fec::encode(blk, crate::fec::parity_count(blk.len())).iter().enumerate() {
+            pkt.clear();
+            pkt.extend_from_slice(&header(7, key as u8, fno, ((b << 8) | j) as u16, cnt as u16, ts));
+            pkt.extend_from_slice(par);
+            send(&pkt, &mut sent);
         }
     }
 }
