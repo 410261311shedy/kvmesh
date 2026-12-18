@@ -262,6 +262,9 @@ enum Dec {
     #[cfg(windows)]
     Mf(crate::mfdec::MfDecoder),
     Oh(openh264::decoder::Decoder),
+    /// Mac：VideoToolbox 硬體解碼（連續失敗就換回軟體解碼）
+    #[cfg(target_os = "macos")]
+    Vt(crate::macvt::VtDecoder, u32),
 }
 
 impl Dec {
@@ -271,6 +274,11 @@ impl Dec {
             Ok(d) => { shared.log(t!("延伸螢幕：使用 Windows 內建 H.264 解碼器")); return Some(Dec::Mf(d)); }
             Err(e) => shared.log(t!("Windows 內建解碼器無法使用（{}），改用軟體解碼", e)),
         }
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("KVMESH_SWDEC").is_none() {
+            shared.log(t!("延伸螢幕：使用 Mac 硬體解碼（VideoToolbox）"));
+            return Some(Dec::Vt(crate::macvt::VtDecoder::new(), 0));
+        }
         match openh264::decoder::Decoder::new() {
             Ok(d) => Some(Dec::Oh(d)),
             Err(e) => { shared.log(t!("無法建立 H.264 解碼器：{}", e)); None }
@@ -278,7 +286,21 @@ impl Dec {
     }
 
     fn decode(&mut self, data: &[u8], px: &mut Vec<eframe::egui::Color32>) -> Result<Option<(usize, usize)>, ()> {
+        #[cfg(target_os = "macos")]
+        if let Dec::Vt(d, fails) = self {
+            match d.decode(data, px) {
+                Ok(r) => { *fails = 0; return Ok(r); }
+                Err(_) => {
+                    *fails += 1;
+                    // 硬體解碼一直失敗：換回軟體解碼（下一張關鍵畫格開始）
+                    if *fails >= 10 { if let Ok(o) = openh264::decoder::Decoder::new() { *self = Dec::Oh(o); } }
+                    return Err(());
+                }
+            }
+        }
         match self {
+            #[cfg(target_os = "macos")]
+            Dec::Vt(..) => Err(()),
             #[cfg(windows)]
             Dec::Mf(d) => d.decode(data, px).map_err(|_| ()),
             Dec::Oh(d) => match d.decode(data) {
@@ -380,5 +402,35 @@ pub fn start_stream(shared: &Shared, peer: &str, ip: std::net::IpAddr, w: i32, h
         sh.repaint();
     });
     Some(Streamer { child: Some(child), sig: extra.to_vec() })
+    }
+}
+
+/// 解碼測速（Mac）：檔案是 Annex-B，用 AUD（00 00 00 01 09）切成一張一張
+#[cfg(target_os = "macos")]
+pub fn bench_dec(data: &[u8]) {
+    let mut cuts: Vec<usize> = (0..data.len().saturating_sub(5)).filter(|&i| data[i..i + 5] == [0, 0, 0, 1, 9]).collect();
+    cuts.push(data.len());
+    let frames: Vec<&[u8]> = cuts.windows(2).map(|w| &data[w[0]..w[1]]).collect();
+    let mut px = Vec::new();
+    let mut last: Vec<Vec<eframe::egui::Color32>> = Vec::new();
+    for hw in [true, false] {
+        let mut d = if hw { Dec::Vt(crate::macvt::VtDecoder::new(), 0) } else { Dec::Oh(openh264::decoder::Decoder::new().unwrap()) };
+        let (mut n, mut sum, mut worst, mut fail) = (0u32, 0f64, 0f64, 0u32);
+        for f in &frames {
+            let t = std::time::Instant::now();
+            match d.decode(f, &mut px) {
+                Ok(Some(_)) => { let ms = t.elapsed().as_secs_f64() * 1000.0; n += 1; sum += ms; worst = worst.max(ms); }
+                Ok(None) => {}
+                Err(_) => fail += 1,
+            }
+        }
+        last.push(px.clone());
+        println!("{}: {} 張，平均 {:.2} ms，最慢 {:.2} ms，失敗 {}", if hw { "硬體 VideoToolbox" } else { "軟體 openh264" }, n, sum / n.max(1) as f64, worst, fail);
+    }
+    // 兩種解碼結果的最後一張：每個色彩通道的平均差（0～255）
+    if last.len() == 2 && last[0].len() == last[1].len() && !last[0].is_empty() {
+        let d: u64 = last[0].iter().zip(&last[1]).map(|(a, b)| (a.r() as i32 - b.r() as i32).unsigned_abs() as u64 + (a.g() as i32 - b.g() as i32).unsigned_abs() as u64 + (a.b() as i32 - b.b() as i32).unsigned_abs() as u64).sum();
+        for &(x, y) in &[(100usize, 100usize), (960, 540), (1500, 900)] { let i = y * 1920 + x; if i < last[0].len() { println!("({x},{y}) 硬體 {:?} 軟體 {:?}", last[0][i], last[1][i]); } }
+        println!("硬體與軟體畫面平均差：{:.2}（每通道，0～255）", d as f64 / (last[0].len() * 3) as f64);
     }
 }

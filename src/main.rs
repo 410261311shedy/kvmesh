@@ -26,6 +26,8 @@ mod encbench;
 mod winaudio;
 #[cfg(target_os = "macos")]
 mod macaudio;
+#[cfg(target_os = "macos")]
+mod macvt;
 mod fast;
 mod files;
 mod plat;
@@ -1204,6 +1206,15 @@ fn main() {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             drop(s);
             shared.log("編碼測試結束");
+            return;
+        }
+    }
+    // 測 Mac 解碼：kvmesh --bench-dec 檔案.h264（每張前面有 AUD）——硬體與軟體各解一次，印出每張平均毫秒
+    #[cfg(target_os = "macos")]
+    {
+        let a: Vec<String> = std::env::args().collect();
+        if let Some(i) = a.iter().position(|x| x == "--bench-dec") {
+            display::bench_dec(&std::fs::read(&a[i + 1]).expect("read"));
             return;
         }
     }
