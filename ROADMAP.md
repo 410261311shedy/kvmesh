@@ -1,6 +1,6 @@
 # Roadmap
 
-Status as of 2026-12-17. 繁體中文在下方。
+Status as of 2026-12-19. 繁體中文在下方。
 
 ## Not yet (in priority order)
 
@@ -16,13 +16,13 @@ Status as of 2026-12-17. 繁體中文在下方。
    - Authenticate the extended-display stream.
 
    **Until this lands, don't run KVMesh on a network you don't trust.**
-2. **Extended display Windows → Mac.** Today only a Mac can send and only Windows can receive.
-3. **Edge detection on secondary displays.** Today only the primary display's edges switch machines (`CGMainDisplayID` on macOS, `SM_CXSCREEN` on Windows).
-4. **FEC for the extended display.** Over the internet a lost packet tears the picture until the next keyframe. Today the receiver asks for a keyframe, and the sender lowers its bitrate.
+2. **Edge detection on secondary displays.** Today only the primary display's edges switch machines (`CGMainDisplayID` on macOS, `SM_CXSCREEN` on Windows).
+3. **4:4:4 video.** Small text in a stream has faint colour fringes because H.264 4:2:0 keeps colour at half resolution. NVIDIA encoders can do 4:4:4; the AMD encoder tested can't.
+4. **Sound: lower and steadier latency.** The audio buffer swings between 10 and 140 ms (90 ms median) and drops a few packets per match. Needs clock-drift handling and a smaller buffer, and possibly Opus.
 5. **Linux build.**
 6. **A more mature Android client.** Taps, typing and IME behaviour are lightly tested, and it can't be the controller.
 7. **Signed releases, built by GitHub Actions.** Actions builds macOS and Windows on every push but only uploads artifacts. Releases are made by hand and are unsigned (macOS ad-hoc signature), and every new Mac build needs Accessibility granted again.
-8. **Measurements still missing:** end-to-end input latency, game-mode overlay readings, and all numbers on a LAN (see README → Performance).
+8. **Measurements still missing:** end-to-end input latency, game-mode overlay readings, Get screen with Full-speed network on, and the extended display on a LAN (see README → Performance).
 
 ## In progress (on `main`, partly untested)
 
@@ -32,7 +32,7 @@ Status as of 2026-12-17. 繁體中文在下方。
 
 These build on both platforms, and the languages were checked in screenshots. Recording a custom shortcut has **not been tested**.
 
-## Done (on `main`, v0.3.0)
+## Done (v0.3.0)
 
 - Shared keyboard and mouse between macOS and Windows; edge switching; drag-tile layout synced to every machine.
 - Any machine can take control (button or Ctrl+Alt+M); ordered handoff, no fixed host.
@@ -43,6 +43,9 @@ These build on both platforms, and the languages were checked in screenshots. Re
 - Clipboard text and images; file copy/paste and drag across the edge.
 - Game mode: lock, raw relative movement, per-machine "gaming PC" auto-lock, latency overlay.
 - Extended display Mac → Windows: virtual display, ScreenCaptureKit, VideoToolbox H.264, D3D11 hardware decode, adaptive bitrate, quality/resolution/frame-rate presets, static mode.
+- Get screen (Windows → Mac): DXGI capture, GPU scaling and colour conversion, AMF / NVENC called directly, Media Foundation and openh264 fallbacks, Reed-Solomon FEC, adaptive bitrate with a per-resolution ceiling, VideoToolbox decoding, sound with the remote speakers muted by default, encoder and decoder options.
+- Notch island on the Mac with presets (Auto, Game, Smooth, Quality, Static screen), live options and per-stage timings.
+- Game mode on Cmd+G, cross key to leave the locked screen, automatic relative movement when a game hides the cursor, Full-speed network (AirDrop scanning paused, priority packets).
 - Tray, single instance, one-click log copy.
 - Android client (early).
 - GitHub Actions build for macOS and Windows.
@@ -65,13 +68,13 @@ These build on both platforms, and the languages were checked in screenshots. Re
    - 延伸螢幕串流也要驗證來源。
 
    **這些完成之前，請不要在不信任的網路上使用。**
-2. **延伸螢幕 Windows → Mac。** 現在只有 Mac 能送、Windows 能收。
-3. **副螢幕的邊緣偵測。** 現在只有主螢幕的邊緣會切換電腦。
-4. **延伸螢幕的掉包補救（FEC）。** 走網際網路時一掉包，畫面就會破碎到下一張關鍵畫格。目前的做法是接收端要求關鍵畫格、送出端降碼率。
+2. **副螢幕的邊緣偵測。** 現在只有主螢幕的邊緣會切換電腦。
+3. **4:4:4 畫面。** 串流裡的小字邊緣有淡淡的彩邊，因為 H.264 4:2:0 的顏色只有一半解析度。NVIDIA 編碼器支援 4:4:4，測試用的 AMD 編碼器不支援。
+4. **聲音：延遲再低、再穩。** 聲音緩衝在 10–140 ms 之間跳動（中位數 90 ms），一局會掉幾次。需要處理兩台時脈的漂移、縮小緩衝，也可能改用 Opus。
 5. **Linux 版。**
 6. **更成熟的 Android 用戶端。** 點擊、打字、輸入法只做過少量測試，也不能當主控。
 7. **由 GitHub Actions 產生、有簽章的發布檔。** Actions 每次推送都會編譯 macOS 與 Windows，但只上傳成品。發布是手動做的而且沒有簽章，Mac 每換一版就要重新允許輔助使用。
-8. **還缺的量測：** 輸入端到端延遲、遊戲模式浮層的讀數，以及區網下的所有數字。
+8. **還缺的量測：** 輸入端到端延遲、遊戲模式浮層的讀數、開啟全速網路時的取得畫面，以及區網下的延伸螢幕。
 
 ### 進行中（已在 `main`，部分尚未測試）
 
@@ -81,7 +84,7 @@ These build on both platforms, and the languages were checked in screenshots. Re
 
 兩個平台都能編譯，語言也用截圖檢查過；錄製自訂快捷鍵**尚未測試**。
 
-### 已完成（`main`，v0.3.0）
+### 已完成（v0.3.0）
 
 - macOS 與 Windows 共用鍵鼠、邊緣切換、拖動方塊排佈局並同步到每台。
 - 任何一台都能搶主控（按鈕或 Ctrl+Alt+M），有先後順序，沒有固定主機。
@@ -92,6 +95,9 @@ These build on both platforms, and the languages were checked in screenshots. Re
 - 剪貼簿文字與圖片；檔案複製貼上、拖過邊緣。
 - 遊戲模式：鎖定、原始相對移動、指定「遊戲電腦」自動鎖定、延遲浮層。
 - 延伸螢幕 Mac → Windows：虛擬螢幕、ScreenCaptureKit、VideoToolbox H.264、D3D11 硬體解碼、自動碼率、畫質／解析度／幀率選項、靜態模式。
+- 取得畫面（Windows → Mac）：DXGI 擷取、顯示卡縮放與轉色、直接呼叫 AMF／NVENC、Media Foundation 與 openh264 備援、Reed-Solomon FEC、依解析度設上限的自動碼率、VideoToolbox 解碼、聲音（預設對方喇叭靜音）、編碼與解碼方式選項。
+- Mac 瀏海靈動島：用途預設（自動、遊戲、流暢優先、畫質優先、靜態畫面）、即時調整選項、各環節毫秒。
+- 遊戲模式改用 Cmd+G、按住穿越鍵離開鎖定畫面、遊戲藏起游標時自動改送相對移動、全速網路（暫停 AirDrop 掃描、封包優先）。
 - 托盤、只開一個、紀錄一鍵複製。
 - Android 用戶端（初步）。
 - GitHub Actions 編譯 macOS 與 Windows。

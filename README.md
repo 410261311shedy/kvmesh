@@ -14,13 +14,14 @@ KVMesh shares one keyboard and mouse across macOS and Windows computers. It can 
   - The LAN pairing PIN is empty by default. With an empty PIN, any machine on the LAN is accepted without a check.
   - Machines on Tailscale are always accepted. If the `tailscale` command can't be found, every address in 100.64.0.0/10 is accepted.
   - Traffic is not encrypted, so keystrokes, clipboard and files travel in plain text.
-  - The extended-display video port (UDP 24804) accepts a stream from any sender.
+  - The video port (UDP 24804) accepts a stream from any sender.
   - A PIN check does exist (HMAC-SHA256 challenge), so set a PIN in Settings if you use KVMesh on a LAN. Auto-generated pairing and encryption are the first items on the [roadmap](ROADMAP.md).
-- **The extended display only works Mac → Windows.** A Mac or Android device can't act as the screen yet, and Windows can't send its screen.
+- **Streaming works Windows → Mac and Mac → Windows only.** "Get screen" (a Windows PC streamed to a Mac) and the extended display (a Mac extended onto a Windows PC) are separate features. Mac → Mac, Windows → Windows and Android screens are not supported.
+- **Small text has faint colour fringes in a stream.** H.264 here uses 4:2:0, which keeps colour at half resolution. It shows most when the Windows desktop runs below its native resolution. 4:4:4 would fix it, but the AMD encoder in the test machine doesn't support it.
+- **The stream is not encrypted,** and the video port accepts a stream from any sender (see Security above).
 - **Screen-edge switching only works on the primary display.** The edges of secondary monitors don't switch machines.
-- **The extended display has no packet-loss recovery (FEC).** Over the internet, a lost packet can leave torn blocks on screen until the next keyframe.
 - **There is no Linux build.** The Android client (`android/`) is early work. It receives mouse and keyboard input through an Accessibility service, and tapping and typing on it are only lightly tested.
-- **Releases are unsigned.** The newest published binaries are v0.2.0. v0.3.0 (extended display) builds in GitHub Actions but has not been released. macOS shows a warning on first launch.
+- **Releases are unsigned.** macOS shows a warning on first launch, and every new Mac build needs Accessibility allowed again.
 - **Custom shortcut keys are untested.** You can record your own shortcuts in Settings, but recording has not been tested on real machines yet.
 
 The full list is in [ROADMAP.md](ROADMAP.md).
@@ -31,19 +32,28 @@ The full list is in [ROADMAP.md](ROADMAP.md).
    - Move the cursor past a screen edge and it continues on the next machine.
    - Arrange machines by dragging tiles in a grid. The layout syncs to every machine.
    - There is no fixed host: any machine can take control with a button or Ctrl+Alt(Option)+M.
-2. **Extended display.** A Windows PC becomes a second monitor for a Mac.
+2. **Streaming a Windows PC to a Mac ("Get screen").** Right-click a Windows machine's tile and choose 取得畫面 (Get screen). Its screen and sound stream to the Mac full screen, and the Mac keyboard and mouse control it.
+   - **On Windows:** DXGI Desktop Duplication captures the screen, and the GPU scales and colour-converts it. The video is encoded on the GPU by calling AMD AMF or NVIDIA NVENC directly, through Media Foundation on other GPUs, or with openh264 in software. The capture and encode work runs at raised GPU priority, so a game that fills the GPU doesn't hold it up.
+   - **On the network:** UDP with Reed-Solomon parity packets (FEC), so a lost packet is rebuilt instead of tearing the picture. The bitrate adapts, and each resolution has a ceiling so that one large frame can't flood the link.
+   - **On the Mac:** VideoToolbox decodes in hardware, with openh264 as the fallback. The picture fills the screen below the notch.
+   - **Sound:** by default it plays only on the Mac, and the Windows speakers are muted while you watch. You can make it play on both, or turn it off.
+   - **Dynamic island:** a black strip that blends into the MacBook notch. Collapsed, it shows the numbers you tick beside the camera: frame rate, bitrate, latency, round trip, resolution, packet loss, and the time spent at each stage (capture, encode, send, network one-way, decode, display wait). Click it, or press Ctrl+Option+S, to open the menu: presets (Auto, Game, Smooth, Quality, Static screen), resolution, frame rate, bitrate, sound, encoder, decoder and game options. Changes apply at once.
+   - **Leaving the stream:** swipe up with three fingers (Mission Control) or switch Spaces, and the mouse returns to the Mac while the stream keeps running. Come back and it locks into the stream again.
+3. **Extended display (Mac → Windows).** A Windows PC becomes a second monitor for a Mac.
    - **On the Mac:** KVMesh creates a virtual display, captures it with ScreenCaptureKit and encodes it in hardware with VideoToolbox (H.264).
    - **On Windows:** the GPU decodes the video through Media Foundation + D3D11, and a small shader draws it. Frames never pass through the CPU.
    - **Presets:** Auto, Smooth (720p), Quality (native resolution) and Static screen. Static screen is for documents or a music player: it runs at a low frame rate and sends almost nothing while the screen is still.
    - Resolution and frame rate can also be set by hand.
-3. **Clipboard and files across the edge.**
+4. **Clipboard and files across the edge.**
    - Copy text or an image (screenshots included) on one machine and paste it on the other.
    - To move a file, copy it and paste it on the other machine, or drag it across the edge. It lands in the folder window open on the other side, or on the desktop if none is open.
    - Other received files go to `Downloads/KVMesh/`.
-4. **Auto-discovery on LAN and Tailscale.** On a LAN, machines find each other by UDP broadcast. On Tailscale, KVMesh reads your tailnet's machines from `tailscale status`.
-5. **Game mode.** For FPS games.
-   - It locks the cursor to one machine and sends raw relative mouse movement over the UDP fast path.
-   - Mark a machine as a "gaming PC" (right-click its tile) and it locks automatically when the cursor enters it.
+5. **Auto-discovery on LAN and Tailscale.** On a LAN, machines find each other by UDP broadcast. On Tailscale, KVMesh reads your tailnet's machines from `tailscale status`.
+6. **Game mode.** For FPS games. Press **Cmd+G** on the Mac (Ctrl+Alt+G on Windows), or pick the Game preset in the island.
+   - The mouse stays on that machine's screen. To move to the next machine, hold the cross key (Command by default, changeable in Settings) and push toward the edge. The cross key is not sent to the game.
+   - Raw relative mouse movement travels over the UDP fast path. When a game hides the cursor, KVMesh switches to relative movement by itself, even without streaming, so FPS games can turn the camera.
+   - Mark a machine as a "gaming PC" and it locks automatically when you get its screen.
+   - **Full-speed network** (optional): while game mode is on, the Mac pauses AirDrop scanning, which otherwise stalls Wi-Fi for about 0.1 s every few seconds. It asks for your Mac password, and AirDrop comes back when game mode ends. Stream packets are also marked high priority.
    - An optional overlay on the gaming PC shows round-trip time, input rate, longest gap and packet loss.
 
 Also included:
@@ -63,6 +73,8 @@ Also included:
 | Network | Control: TCP, one JSON message per line. Input: UDP fast path (button and key events sent three times, duplicates dropped). Discovery: UDP broadcast. Files and clipboard: TCP |
 | Extended display, Mac side | Swift helper `kvmesh-display`: CGVirtualDisplay (private API), ScreenCaptureKit, VideoToolbox H.264, paced UDP with adaptive bitrate |
 | Extended display, Windows side | Media Foundation H.264 decoder on D3D11, with a pixel shader that converts NV12 to RGB. Fallbacks: Media Foundation software decoding, then openh264 |
+| Get screen, Windows side | DXGI Desktop Duplication, D3D11 video processor for scaling and colour conversion, AMF / NVENC called directly, Media Foundation, openh264; WASAPI loopback for sound |
+| Get screen, Mac side | VideoToolbox decoding (openh264 fallback), Reed-Solomon FEC, egui full-screen view with the notch island |
 | Android client | Java AccessibilityService, built without Gradle |
 
 Each desktop binary is 6–7 MB. MIT licensed.
@@ -98,6 +110,22 @@ All numbers were measured on 2026-12-17 with this setup:
 | Game-mode overlay readings | **not measured yet** | The overlay exists; no run was recorded |
 | Any of the above on a LAN | **not measured yet** | Every number above was measured over the internet |
 
+#### Get screen (Windows → Mac), measured 2026-12-19
+
+Setup: the same M4 MacBook Air, and an AMD handheld gaming PC with integrated graphics (Windows 11). The Mac joined the handheld's own Wi-Fi hotspot (5 GHz, 40 MHz, -52 dBm). The numbers come from KVMesh's own logs during a 16-minute Overwatch match at 1920×1080, 60 fps, 20 Mbps.
+
+| What | Result | Notes |
+| --- | --- | --- |
+| Frame rate on the Mac | 59–60 fps (median) | The Mac screen is 60 Hz, so the stream is capped there |
+| Capture to shown on the Mac | 17 ms median, 21 ms p90, 27 ms max | Acknowledgement time minus half the round trip; the two clocks differ by a few ms |
+| Network round trip | 11 ms median, 13 ms p90 | |
+| Encode (AMF, called directly) | 0.9 ms per frame | |
+| Send | 2 ms per frame | Paced, so a frame never arrives as one burst |
+| Decode on the Mac (VideoToolbox) | 4 ms per frame | openh264 took 9.6–10 ms on the same 1080p clip |
+| Packet loss | 0 lost; FEC rebuilt at most 1 frame per 5 s | |
+| Longest gap between frames | 40 ms median, 119 ms p90, 385 ms max (per 5 s) | Wi-Fi stalls, not the program: the sender's gaps stayed under 40 ms. Pausing AirDrop scanning (Full-speed network) is meant to remove the regular ones; not yet measured with it on |
+| Mouse to the game | not measured | |
+
 The design choices behind these numbers:
 
 - **Input travels over UDP** (port 24800) and skips the TCP queue. Button and key events are sent three times and the receiver drops duplicates, so a single lost packet doesn't lose a click. Control messages, layout, clipboard and files travel over TCP.
@@ -110,7 +138,7 @@ The design choices behind these numbers:
 ### Use it
 
 1. Get a binary in one of these ways:
-   - Download one from [Releases](https://github.com/pttangent/kvmesh/releases). That is v0.2.0, which has no extended display.
+   - Download one from [Releases](https://github.com/pttangent/kvmesh/releases).
    - Take the artifact from the latest [Actions](https://github.com/pttangent/kvmesh/actions) build.
    - Build it yourself (see below).
 2. Run `KVMesh.app` or `KVMesh.exe` on every machine.
@@ -122,6 +150,8 @@ macOS permissions:
 - **Screen Recording** is needed only for the extended display.
 - Every new build must be allowed again.
 
+To stream a Windows PC to the Mac: right-click its tile and choose 取得畫面 (Get screen). Press Ctrl+Option+Q or the island's stop button to end it.
+
 To use the extended display:
 1. Right-click the Windows machine's tile, or tick it in the 延伸螢幕 (Extended display) tab.
 2. On the Mac, position the new display in System Settings → Displays.
@@ -130,7 +160,9 @@ To use the extended display:
 | --- | --- |
 | Ctrl + Alt(Option) + Q | Bring the cursor back to this machine (emergency) |
 | Ctrl + Alt(Option) + M | Make this machine the controller |
-| Ctrl + Alt(Option) + G | Turn game mode on or off |
+| Cmd + G (Mac), Ctrl + Alt + G (Windows) | Turn game mode on or off |
+| Ctrl + Option + S | Open or close the island menu while streaming |
+| Hold Command + push to an edge | Leave the locked screen in game mode |
 
 | Port | Protocol | Use |
 | --- | --- | --- |
@@ -139,7 +171,7 @@ To use the extended display:
 | 24801 | UDP | Discovery |
 | 24802 | TCP | Files and clipboard |
 | 24803 | TCP (127.0.0.1 only) | Single-instance handoff |
-| 24804 | UDP | Extended-display video |
+| 24804 | UDP | Video and sound (extended display and Get screen) |
 
 How to build:
 - **macOS:** run `./bundle_mac.sh` (needs Rust and the Xcode command-line tools). It produces `dist/KVMesh.app`.
@@ -163,7 +195,9 @@ To change KVMesh yourself, give an agent this repository and a concrete request:
 | `src/files.rs` | Clipboard and file transfer |
 | `src/plat_mac.rs`, `src/plat_win.rs` | Input capture and injection for each OS |
 | `src/main.rs` | Interface |
-| `src/display.rs`, `src/d3dview.rs`, `src/mfdec.rs` | Extended display, receiving side (Windows) |
+| `src/display.rs`, `src/d3dview.rs`, `src/mfdec.rs` | Video receiving side: packets, FEC, decoding (Windows) |
+| `src/winsend.rs`, `src/amfenc.rs`, `src/nvenc.rs`, `src/mfenc.rs`, `src/winaudio.rs` | Get screen, sending side (Windows): capture, encoders, sound |
+| `src/macvt.rs`, `src/macaudio.rs` | Get screen, receiving side (Mac): VideoToolbox decoding, sound |
 | `display/main.swift` | Extended display, sending side (Mac helper) |
 | `android/` | Android client |
 
@@ -183,13 +217,14 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
   - 區網配對碼預設是空的。配對碼空白時，區網上任何電腦都會直接被接受，不做檢查。
   - Tailscale 上的電腦一律接受。找不到 `tailscale` 指令時，100.64.0.0/10 網段的位址全部接受。
   - 連線沒有加密，按鍵、剪貼簿、檔案都以明文傳送。
-  - 延伸螢幕的畫面埠（UDP 24804）接受任何來源的串流。
+  - 畫面埠（UDP 24804）接受任何來源的串流。
   - 程式有配對碼驗證（HMAC-SHA256 挑戰），在區網使用請到設定填入配對碼。自動產生配對碼與加密是[路線圖](ROADMAP.md)上最優先的項目。
-- **延伸螢幕只支援 Mac → Windows。** Mac、Android 還不能當螢幕，Windows 也還不能送出畫面。
+- **串流只支援 Windows → Mac 和 Mac → Windows。**「取得畫面」（Windows 串流到 Mac）和延伸螢幕（Mac 延伸到 Windows）是兩個功能。Mac → Mac、Windows → Windows 和 Android 螢幕都還不支援。
+- **串流畫面的小字邊緣有淡淡的彩邊。** 這裡的 H.264 用 4:2:0，顏色只有一半解析度；Windows 桌面低於原生解析度時最明顯。改用 4:4:4 才能根治，但測試機的 AMD 編碼器不支援。
+- **串流沒有加密，** 畫面埠也接受任何來源的串流（見上面的安全性）。
 - **螢幕邊緣切換只在主螢幕有效。** 副螢幕的邊緣不會切換電腦。
-- **延伸螢幕沒有掉包補救（FEC）。** 走網際網路時一旦掉包，畫面會出現破碎方塊，直到下一張關鍵畫格。
 - **沒有 Linux 版。** Android 用戶端（`android/`）還很初步：它靠「無障礙服務」接收鍵鼠，點擊和打字只做過少量測試。
-- **發布檔沒有簽章。** 目前最新發布的執行檔是 v0.2.0。v0.3.0（延伸螢幕）在 GitHub Actions 能編譯，但還沒發布。macOS 第一次開啟時會跳出警告。
+- **發布檔沒有簽章。** macOS 第一次開啟時會跳出警告，Mac 每換一版都要重新允許輔助使用。
 - **自訂快捷鍵尚未測試。** 可以在設定裡錄製自己的快捷鍵，但還沒在真機上測過。
 
 完整清單在 [ROADMAP.md](ROADMAP.md)。
@@ -200,20 +235,29 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
    - 游標移過螢幕邊緣，就會接著出現在下一台電腦。
    - 在格子裡拖動方塊來排列各台電腦，佈局會同步到每一台。
    - 沒有固定的主控：任何一台按按鈕或 Ctrl+Alt(Option)+M 都能接手控制。
-2. **延伸螢幕。** 把 Windows 電腦當成 Mac 的第二個螢幕。
+2. **把 Windows 電腦串流到 Mac（取得畫面）。** 在 Windows 電腦的方塊上按右鍵，選「取得畫面」。它的畫面和聲音會全螢幕串流到 Mac，用 Mac 的鍵盤滑鼠操作。
+   - **Windows 端：** 用 DXGI Desktop Duplication 擷取畫面，縮放和轉色都在顯示卡上做。編碼直接呼叫 AMD AMF 或 NVIDIA NVENC，其他顯示卡用 Media Foundation，也可以用 openh264 軟體編碼。擷取和編碼的顯示卡優先權會調高，遊戲把顯示卡吃滿時也不用排隊。
+   - **網路：** UDP 加 Reed-Solomon 補救封包（FEC），掉了封包可以補回來，畫面不會破碎。碼率會自動升降，每種解析度有上限，避免一張太大塞住網路。
+   - **Mac 端：** 用 VideoToolbox 硬體解碼，不行就用 openh264。畫面蓋滿瀏海下方的整個螢幕。
+   - **聲音：** 預設只在 Mac 播放，觀看時 Windows 的喇叭會靜音。可以改成兩邊都響，或不傳聲音。
+   - **靈動島：** 融進 MacBook 瀏海的一條黑帶。收合時在鏡頭兩邊顯示你勾選的數字：張數、碼率、延遲、網路來回、解析度、掉包，以及各環節花的時間（擷取、編碼、送出、網路單程、解碼、等待顯示）。點它或按 Ctrl+Option+S 展開選單：用途（自動、遊戲、流暢優先、畫質優先、靜態畫面）、解析度、幀率、碼率、聲音、編碼、解碼和遊戲選項，改了立刻生效。
+   - **離開串流：** 三指往上滑（任務控制）或切換桌面時，滑鼠會回到 Mac，串流照常；回到串流畫面就再鎖回去。
+3. **延伸螢幕（Mac → Windows）。** 把 Windows 電腦當成 Mac 的第二個螢幕。
    - **Mac 端：** 建立虛擬螢幕，用 ScreenCaptureKit 擷取，再由 VideoToolbox 硬體編碼（H.264）。
    - **Windows 端：** 透過 Media Foundation + D3D11 在顯示卡上解碼，再用小型著色器畫出來。畫面不經過 CPU。
    - **畫質預設：** 自動、流暢優先（720p）、畫質優先（原生解析度）、靜態畫面。靜態畫面適合看文件或放音樂：幀率低，畫面不動時幾乎沒有流量。
    - 解析度和幀率也可以自己選。
-3. **剪貼簿與檔案跨邊緣。**
+4. **剪貼簿與檔案跨邊緣。**
    - 在一台複製文字或圖片（含截圖），可以在另一台貼上。
    - 要傳檔案，可以複製後到另一台貼上，也可以直接拖著檔案越過邊緣。檔案會放進對方目前開著的資料夾視窗，沒有開資料夾就放桌面。
    - 其他收到的檔案存在 `下載/KVMesh/`。
-4. **區網與 Tailscale 自動發現。** 區網內用 UDP 廣播互相找到；Tailscale 則從 `tailscale status` 讀出同一個 tailnet 上的電腦。
-5. **遊戲模式。** 給 FPS 遊戲用。
-   - 把游標鎖在一台電腦上，透過 UDP 快速通道送出原始的相對移動。
-   - 在方塊上按右鍵，可以把某台設為「遊戲電腦」，游標一進去就自動鎖定。
-   - 遊戲電腦上可以開效能浮層，顯示來回延遲、輸入頻率、最長間隔、掉包。
+5. **區網與 Tailscale 自動發現。** 區網內用 UDP 廣播互相找到；Tailscale 則從 `tailscale status` 讀出同一個 tailnet 上的電腦。
+6. **遊戲模式。** 給 FPS 遊戲用。在 Mac 按 **Cmd+G**（Windows 是 Ctrl+Alt+G），或在靈動島選「遊戲」。
+   - 滑鼠鎖在那台的畫面裡。要換到下一台，按住穿越鍵（預設 Command，可在設定改）往邊緣推。穿越鍵不會送到遊戲。
+   - 走 UDP 快速通道送原始相對移動。遊戲把游標藏起來時，就算沒有串流，KVMesh 也會自動改送相對移動，FPS 遊戲的視角才轉得動。
+   - 把某台設成「遊戲電腦」，取得它的畫面時會自動鎖定。
+   - **全速網路**（可選）：遊戲模式期間，Mac 暫停 AirDrop 掃描（它每隔幾秒會讓 Wi-Fi 停約 0.1 秒）。會請你輸入 Mac 密碼，關掉遊戲模式就恢復。串流封包也會標成最高優先。
+   - 遊戲電腦上可以開效能浮層，顯示來回延遲、輸入頻率、最長間隔與掉包。
 
 另外還有：
 - **系統托盤：** 關掉視窗後在背景繼續執行。
@@ -232,6 +276,8 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
 | 網路 | 控制：TCP，一行一個 JSON 訊息。輸入：UDP 快速通道（按鍵與按鈕事件各送三次，接收端去除重複）。自動發現：UDP 廣播。檔案與剪貼簿：TCP |
 | 延伸螢幕：Mac 端 | Swift 小程式 `kvmesh-display`：CGVirtualDisplay（私有 API）、ScreenCaptureKit、VideoToolbox H.264，以平均節奏送出、會自動調整碼率的 UDP |
 | 延伸螢幕：Windows 端 | Media Foundation H.264 解碼器接 D3D11，由像素著色器把 NV12 轉成 RGB。備援：Media Foundation 軟體解碼，再不行用 openh264 |
+| 取得畫面：Windows 端 | DXGI Desktop Duplication、D3D11 影像處理器縮放與轉色、直接呼叫 AMF／NVENC、Media Foundation、openh264；聲音用 WASAPI loopback |
+| 取得畫面：Mac 端 | VideoToolbox 解碼（備援 openh264）、Reed-Solomon FEC、egui 全螢幕畫面加瀏海靈動島 |
 | Android 用戶端 | Java AccessibilityService，不透過 Gradle 編譯 |
 
 桌面版執行檔每個 6–7 MB，MIT 授權。
@@ -267,6 +313,22 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
 | 遊戲模式浮層的讀數 | **尚未量測** | 浮層已經有了，但沒有留下測試紀錄 |
 | 以上任何一項在區網下的表現 | **尚未量測** | 上面全部是經網際網路量到的 |
 
+#### 取得畫面（Windows → Mac），2026-12-19 量測
+
+環境：同一台 M4 MacBook Air，加一台內顯的 AMD 遊戲掌機（Windows 11）。Mac 連掌機自己開的 Wi-Fi 熱點（5 GHz、40 MHz、訊號 -52 dBm）。數字來自 KVMesh 自己的紀錄，期間玩了一局 16 分鐘的鬥陣特攻，1920×1080、60 fps、20 Mbps。
+
+| 項目 | 結果 | 說明 |
+| --- | --- | --- |
+| Mac 上的張數 | 每秒 59–60 張（中位數） | Mac 螢幕是 60 Hz，串流上限就是 60 |
+| 從擷取到 Mac 畫出來 | 中位數 17 ms、九成在 21 ms 以內、最長 27 ms | 用回報時間減掉一半來回時間推算；兩台時鐘有幾毫秒誤差 |
+| 網路來回 | 中位數 11 ms、九成在 13 ms 以內 | |
+| 編碼（直接呼叫 AMF） | 每張 0.9 ms | |
+| 送出 | 每張 2 ms | 平均分散送出，一張不會一次全部衝出去 |
+| Mac 解碼（VideoToolbox） | 每張 4 ms | 同一段 1080p 影片用 openh264 要 9.6–10 ms |
+| 掉包 | 沒有掉；FEC 每 5 秒最多補回 1 張 | |
+| 兩張畫面之間最長間隔 | 每 5 秒統計：中位數 40 ms、九成在 119 ms 以內、最長 385 ms | 是 Wi-Fi 停頓，不是程式：送出端的間隔都在 40 ms 以內。「全速網路」暫停 AirDrop 掃描就是要消除規律的停頓，開啟後的效果還沒量 |
+| 滑鼠到遊戲的延遲 | 還沒量 | |
+
 這些數字背後的設計：
 
 - **輸入走 UDP**（24800 埠），不經過 TCP 佇列。按鍵與按鈕事件各送三次，接收端去除重複，所以掉一個包也不會漏掉點擊。控制訊息、佈局、剪貼簿、檔案走 TCP。
@@ -279,7 +341,7 @@ KVMesh 讓 macOS 和 Windows 電腦共用一組鍵盤滑鼠，也能把 Windows 
 ### 怎麼使用
 
 1. 取得執行檔，以下三種方式擇一：
-   - 從 [Releases](https://github.com/pttangent/kvmesh/releases) 下載。那是 v0.2.0，沒有延伸螢幕。
+   - 從 [Releases](https://github.com/pttangent/kvmesh/releases) 下載。
    - 從最新一次 [Actions](https://github.com/pttangent/kvmesh/actions) 編譯結果下載。
    - 自己編譯（見下方）。
 2. 每台電腦都執行 `KVMesh.app` 或 `KVMesh.exe`。
@@ -291,6 +353,8 @@ macOS 權限：
 - 「**螢幕錄製**」只有延伸螢幕需要。
 - 每次換新版本都要重新允許。
 
+把 Windows 電腦串流到 Mac：在它的方塊上按右鍵，選「取得畫面」。按 Ctrl+Option+Q 或靈動島的停止按鈕結束。
+
 使用延伸螢幕：
 1. 在 Windows 那台的方塊上按右鍵，或在「延伸螢幕」分頁勾選它。
 2. 到 Mac 的「系統設定 → 顯示器」調整新螢幕的位置。
@@ -299,7 +363,9 @@ macOS 權限：
 | --- | --- |
 | Ctrl + Alt(Option) + Q | 緊急把游標拉回本機 |
 | Ctrl + Alt(Option) + M | 讓這台成為主控 |
-| Ctrl + Alt(Option) + G | 開關遊戲模式 |
+| Cmd + G（Mac）、Ctrl + Alt + G（Windows） | 開關遊戲模式 |
+| Ctrl + Option + S | 串流時打開或收起靈動島選單 |
+| 按住 Command 往邊緣推 | 遊戲模式時離開鎖定的畫面 |
 
 | 埠 | 協定 | 用途 |
 | --- | --- | --- |
@@ -308,7 +374,7 @@ macOS 權限：
 | 24801 | UDP | 自動發現 |
 | 24802 | TCP | 檔案、剪貼簿 |
 | 24803 | TCP（僅 127.0.0.1） | 只開一個程式時的交接 |
-| 24804 | UDP | 延伸螢幕畫面 |
+| 24804 | UDP | 畫面與聲音（延伸螢幕、取得畫面） |
 
 編譯方式：
 - **macOS：** 執行 `./bundle_mac.sh`（需要 Rust 和 Xcode 命令列工具），會產生 `dist/KVMesh.app`。
@@ -332,7 +398,9 @@ KVMesh 是由程式代理（Claude Code）寫出來的：它依照白話需求�
 | `src/files.rs` | 剪貼簿與檔案傳輸 |
 | `src/plat_mac.rs`、`src/plat_win.rs` | 各系統的鍵鼠擷取與注入 |
 | `src/main.rs` | 介面 |
-| `src/display.rs`、`src/d3dview.rs`、`src/mfdec.rs` | 延伸螢幕接收端（Windows） |
+| `src/display.rs`、`src/d3dview.rs`、`src/mfdec.rs` | 畫面接收端：封包、FEC、解碼（Windows） |
+| `src/winsend.rs`、`src/amfenc.rs`、`src/nvenc.rs`、`src/mfenc.rs`、`src/winaudio.rs` | 取得畫面送出端（Windows）：擷取、編碼器、聲音 |
+| `src/macvt.rs`、`src/macaudio.rs` | 取得畫面接收端（Mac）：VideoToolbox 解碼、聲音 |
 | `display/main.swift` | 延伸螢幕送出端（Mac 小程式） |
 | `android/` | Android 用戶端 |
 
