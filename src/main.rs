@@ -44,6 +44,7 @@ struct App {
     disp_full: bool,
     disp_last: Option<std::time::Instant>,
     disp_gap: f32,
+    ui_prev: Option<std::time::Instant>, ui_sum: f32, ui_n: u32, up_sum: f32,
     disp_fps: f32,
     disp_rect: egui::Rect,
     disp_n: u32,
@@ -98,7 +99,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         shared.lock().repaint = Some(Box::new(move || ctx.request_repaint()));
         let cfg = shared.lock().cfg.clone();
-        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, disp_fps: 0.0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
+        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, ui_prev: None, ui_sum: 0.0, ui_n: 0, up_sum: 0.0, disp_fps: 0.0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
         if app.cfg.start_hidden && app._tray.is_some() { cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         if app.cfg.autostart { app.start(); }
         app
@@ -179,15 +180,23 @@ impl App {
         }
         if !on { return false; }
         let Some(rx) = display::rx() else { return false };
-        let fresh = rx.frame.lock().unwrap().take();
+        // 每次畫面更新畫一張；後面還有排隊的就馬上要求下一次更新
+        let (fresh, more) = { let mut q = rx.frame.lock().unwrap(); let f = q.pop_front(); (f, !q.is_empty()) };
+        if more { ctx.request_repaint(); }
         let mut shown = None;
+        // 量：兩次畫面更新的間隔、上傳畫格到顯示卡花的時間
+        let tnow = std::time::Instant::now();
+        if let Some(p) = self.ui_prev { let d = tnow.duration_since(p).as_secs_f32() * 1000.0; if d < 200.0 { self.ui_sum += d; self.ui_n += 1; } }
+        self.ui_prev = Some(tnow);
         if let Some(f) = fresh {
+            let tu = std::time::Instant::now();
             let img = egui::ColorImage::new([f.w, f.h], f.px);
             match self.disp_tex.as_mut() {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => self.disp_tex = Some(ctx.load_texture("kvmesh_display", img, egui::TextureOptions::LINEAR)),
             }
             shown = Some((f.id, f.ts));
+            self.up_sum += tu.elapsed().as_secs_f32() * 1000.0;
         }
         let r = ui.max_rect().expand(20.0);
         ui.painter().rect_filled(r, 0.0, Color32::BLACK);
@@ -215,6 +224,8 @@ impl App {
             #[cfg(not(windows))]
             let split = String::new();
             self.shared.log(t!("延伸螢幕顯示：{} fps，解碼 {} ms{}，最長間隔 {} ms", format!("{:.0}", self.disp_n as f32 / now.duration_since(self.disp_win).as_secs_f32()), format!("{dec:.1}"), split, format!("{:.0}", self.disp_gap)));
+            self.shared.log(format!("延伸螢幕畫面更新：平均每 {:.1} ms 一次，上傳畫格 {:.1} ms", self.ui_sum / self.ui_n.max(1) as f32, self.up_sum / self.disp_n.max(1) as f32));
+            self.ui_sum = 0.0; self.ui_n = 0; self.up_sum = 0.0;
             self.disp_fps = self.disp_n as f32 / now.duration_since(self.disp_win).as_secs_f32();
             self.disp_n = 0; self.disp_gap = 0.0; self.disp_win = now;
         }

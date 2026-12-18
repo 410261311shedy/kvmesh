@@ -26,7 +26,8 @@ pub struct Frame {
 }
 
 pub struct Rx {
-    pub frame: Mutex<Option<Frame>>,
+    /// 解碼好、等著畫的畫格（最多 4 張：Wi-Fi 常把好幾張一起送到；畫面每秒更新比 60 快，排的很快就消化掉）
+    pub frame: Mutex<std::collections::VecDeque<Frame>>,
     pub last: Mutex<Option<Instant>>,
     /// 最後收到任何串流封包（含每秒的 Ping）的時間：畫面靜止時用它判斷串流還在
     pub alive: Mutex<Option<Instant>>,
@@ -128,7 +129,7 @@ pub fn start_receiver(shared: Shared) {
     };
     crate::plat::no_inherit(&sock);
     let rx = Arc::new(Rx {
-        frame: Mutex::new(None), last: Mutex::new(None), alive: Mutex::new(None),
+        frame: Mutex::new(std::collections::VecDeque::new()), last: Mutex::new(None), alive: Mutex::new(None),
         sock: sock.try_clone().unwrap(), from: Mutex::new(None), stat: Mutex::new((0, 0.0)), native: std::sync::atomic::AtomicBool::new(false),
     });
     let _ = RX.set(rx.clone());
@@ -148,6 +149,7 @@ pub fn start_receiver(shared: Shared) {
         let (mut nshown, mut dsum, mut win) = (0u32, 0f32, Instant::now());
         // 每 5 秒記一次收端各段的張數：收齊、等關鍵畫格而丟掉、解碼出來
         let (mut n_full, mut n_wait, mut n_dec, mut n_broken, mut win5) = (0u32, 0u32, 0u32, 0u32, Instant::now());
+        let (mut n_over, mut n_bunch, mut last_dec) = (0u32, 0u32, Instant::now());
         let mut n_fixed = 0u32;
         // 目前這一格已經收齊交出去了（後面晚到的同位封包、重複封包直接丟）
         let mut done = false;
@@ -210,8 +212,14 @@ pub fn start_receiver(shared: Shared) {
                     n_dec += 1;
                     // 交給畫面：舊的那張若還沒畫，就直接換掉（只顯示最新的，不排隊）
                     let mut f = rx.frame.lock().unwrap();
-                    let old = f.replace(Frame { w, h, px: std::mem::take(&mut px), id: frame, ts });
+                    f.push_back(Frame { w, h, px: std::mem::take(&mut px), id: frame, ts });
+                    // 排太多就丟最舊的：寧可跳一張，也不要整體越來越慢
+                    let old = if f.len() > 4 { f.pop_front() } else { None };
                     drop(f);
+                    // 被蓋掉＝上一張還沒畫出來新的就到了；擠在一起到＝跟上一張解碼完相隔不到 8 ms
+                    if old.is_some() { n_over += 1; }
+                    if last_dec.elapsed() < Duration::from_millis(8) { n_bunch += 1; }
+                    last_dec = Instant::now();
                     if let Some(o) = old { if o.px.len() == w * h { px = o.px; } }
                     *rx.last.lock().unwrap() = Some(Instant::now());
                     shared.repaint();
@@ -221,7 +229,8 @@ pub fn start_receiver(shared: Shared) {
             }
             if win5.elapsed() >= Duration::from_secs(5) {
                 let s = win5.elapsed().as_secs_f32();
-                shared.log(format!("延伸螢幕接收：收齊 {:.0}/s（其中 FEC 補回 {:.0}/s）、缺封包 {:.0}/s、等關鍵畫格丟掉 {:.0}/s、解碼 {:.0}/s", n_full as f32 / s, n_fixed as f32 / s, n_broken as f32 / s, n_wait as f32 / s, n_dec as f32 / s));
+                shared.log(format!("延伸螢幕接收：收齊 {:.0}/s（其中 FEC 補回 {:.0}/s）、缺封包 {:.0}/s、等關鍵畫格丟掉 {:.0}/s、解碼 {:.0}/s（來不及畫被蓋掉 {:.0}/s、擠在一起到 {:.0}/s）", n_full as f32 / s, n_fixed as f32 / s, n_broken as f32 / s, n_wait as f32 / s, n_dec as f32 / s, n_over as f32 / s, n_bunch as f32 / s));
+                n_over = 0; n_bunch = 0;
                 n_fixed = 0; n_full = 0; n_wait = 0; n_dec = 0; n_broken = 0; win5 = Instant::now();
             }
             if win.elapsed() >= Duration::from_secs(1) {

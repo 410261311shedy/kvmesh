@@ -126,6 +126,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let mut warned = false;
         let mut nstat = 0u32;
         let mut pending = false;
+        let mut next_due = Instant::now();
         #[allow(unused_assignments)]
         let mut fit: Option<Fit> = None;
         let mut fit_tried = false;
@@ -238,7 +239,10 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             // 畫面沒變：只在要關鍵畫格或超過靜止重送間隔時重送
             if !have || !(pending || key || last_enc.elapsed() >= idle) { continue; }
             // 不超過設定的幀率：太早到的新畫面先留著（pending），時間到再送，不要丟掉
-            if !key && last_enc.elapsed() < interval.mul_f64(0.9) { continue; }
+            // 依固定時間表送（每 1/fps 秒一格），不是「離上一張夠久」：螢幕 144 Hz 時後者只能送 48 張
+            let now = Instant::now();
+            if !key && now + Duration::from_millis(3) < next_due { continue; }
+            next_due = (next_due + interval).max(now - interval);
             let t_conv = Instant::now();
             let mut tex: Option<ID3D11Texture2D> = None;
             if let Some(g) = gpu.as_mut() {
@@ -561,7 +565,7 @@ impl Fit {
             if (cw / ch - want).abs() < 0.03 { return None; }
             let landscape = cw >= ch;
             // 找比例最接近的；比例一樣時取像素最多、更新率跟現在一樣的
-            let mut best: Option<(f64, f64, bool, DEVMODEW)> = None;
+            let mut best: Option<(f64, f64, f64, DEVMODEW)> = None;
             let mut seen: Vec<String> = Vec::new();
             let mut i = 0u32;
             loop {
@@ -573,12 +577,13 @@ impl Fit {
                 if !seen.contains(&k) { seen.push(k); }
                 if h == 0.0 || (w >= h) != landscape || m.dmBitsPerPel != cur.dmBitsPerPel || h < 600.0 { continue; }
                 let d = (w / h - want).abs();
-                let same_hz = m.dmDisplayFrequency == cur.dmDisplayFrequency;
+                // 同解析度取更新率最高的（螢幕只更新 30 次，串流就不可能超過 30 張）
+                let hz = m.dmDisplayFrequency as f64;
                 let better = match &best {
                     None => true,
-                    Some((bd, bpx, bhz, _)) => d < bd - 0.005 || ((d - bd).abs() <= 0.005 && (w * h > *bpx || (w * h == *bpx && same_hz && !bhz))),
+                    Some((bd, bpx, bhz, _)) => d < bd - 0.005 || ((d - bd).abs() <= 0.005 && (w * h > *bpx || (w * h == *bpx && hz > *bhz))),
                 };
-                if better { best = Some((d, w * h, same_hz, m)); }
+                if better { best = Some((d, w * h, hz, m)); }
             }
             log(format!("投屏：可用解析度 {}", seen.join(" ")));
             let (d, _, _, mut m) = best?;
@@ -586,7 +591,7 @@ impl Fit {
             m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
             let r = ChangeDisplaySettingsExW(p, Some(&m), None, CDS_FULLSCREEN, None);
             if r != DISP_CHANGE_SUCCESSFUL { log(format!("投屏：切換解析度失敗（{}）", r.0)); return None; }
-            log(format!("投屏：螢幕暫時切到 {}×{}，配合對方的比例（串流結束會切回 {}×{}）", m.dmPelsWidth, m.dmPelsHeight, cw, ch));
+            log(format!("投屏：螢幕暫時切到 {}×{} {} Hz，配合對方的比例（串流結束會切回 {}×{} {} Hz）", m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency, cw, ch, cur.dmDisplayFrequency));
             Some(Fit { dev, orig: cur })
         }
     }
