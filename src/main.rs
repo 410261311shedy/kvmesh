@@ -855,7 +855,11 @@ fn main() {
         viewport: egui::ViewportBuilder::default().with_inner_size([780.0, 760.0]).with_title("KVMesh"),
         ..Default::default()
     };
-    let _ = eframe::run_native("KVMesh", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, shared)))));
+    let sh_err = shared.clone();
+    if let Err(e) = eframe::run_native("KVMesh", opts, Box::new(move |cc| Ok(Box::new(App::new(cc, shared))))) {
+        // 視窗建不起來（例如沒有 OpenGL）：記下原因，不要無聲結束
+        sh_err.log(format!("無法開啟視窗：{e}"));
+    }
     // 關掉視窗就整個結束（背景執行緒、Hook、連接埠一起釋放）
     plat::set_game_accel(false);
     std::process::exit(0);
