@@ -44,6 +44,35 @@ pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 
 /// 這台主動停止顯示（取得畫面時游標離開對方）：串流還在也不顯示，等下次 CastStart
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 前向錯誤更正：每幾個資料封包配一個同位封包
+pub const FEC_G: usize = 8;
+const FEC_CHUNK: usize = 1180;
+
+/// 把一個資料封包疊進同位封包：前 2 位元組是長度的 XOR，後面是內容的 XOR（短的補 0）
+pub fn fec_add(parity: &mut [u8], part: &[u8]) {
+    let l = (part.len() as u16).to_le_bytes();
+    parity[0] ^= l[0]; parity[1] ^= l[1];
+    for (p, b) in parity[2..].iter_mut().zip(part) { *p ^= *b; }
+}
+
+/// 這一組剛好缺一包、而且有同位封包：把缺的那包算回來
+fn fec_recover(parts: &mut std::collections::HashMap<u16, Vec<u8>>, parities: &std::collections::HashMap<u16, Vec<u8>>, cnt: u16) -> bool {
+    let mut got = false;
+    for (&grp, par) in parities {
+        let s = grp as usize * FEC_G;
+        let e = (s + FEC_G).min(cnt as usize);
+        let missing: Vec<usize> = (s..e).filter(|i| !parts.contains_key(&(*i as u16))).collect();
+        if missing.len() != 1 || par.len() < 2 { continue; }
+        let mut acc = par.clone();
+        acc.resize(2 + FEC_CHUNK, 0);
+        for i in s..e { if let Some(p) = parts.get(&(i as u16)) { fec_add(&mut acc, p); } }
+        let len = (u16::from_le_bytes([acc[0], acc[1]]) as usize).min(FEC_CHUNK);
+        parts.insert(missing[0] as u16, acc[2..2 + len].to_vec());
+        got = true;
+    }
+    got
+}
+
 /// 串流選單開著（主控端：暫停把鍵鼠送到對方，游標回到本機可以點選單）
 pub static MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 選單面板展開中（MENU 開著但面板沒展開 = 游標只是停在浮動列上）
@@ -117,6 +146,12 @@ pub fn start_receiver(shared: Shared) {
         let mut last_req = Instant::now() - Duration::from_secs(1);
         let mut started = false;
         let (mut nshown, mut dsum, mut win) = (0u32, 0f32, Instant::now());
+        // 每 5 秒記一次收端各段的張數：收齊、等關鍵畫格而丟掉、解碼出來
+        let (mut n_full, mut n_wait, mut n_dec, mut n_broken, mut win5) = (0u32, 0u32, 0u32, 0u32, Instant::now());
+        let mut n_fixed = 0u32;
+        // 目前這一格已經收齊交出去了（後面晚到的同位封包、重複封包直接丟）
+        let mut done = false;
+        let mut parities: std::collections::HashMap<u16, Vec<u8>> = std::collections::HashMap::new();
         let mut px: Vec<eframe::egui::Color32> = Vec::new();
         loop {
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
@@ -130,23 +165,31 @@ pub fn start_receiver(shared: Shared) {
             let c = u16::from_le_bytes(buf[10..12].try_into().unwrap());
             let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
             if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
-            if ty != 1 { continue; }
+            if ty != 1 && ty != 6 { continue; }
             // 新的串流（第一次、換了來源、或停過 3 秒以上）都記一筆
             if !started || gap > Duration::from_secs(3) { started = true; shared.log(t!("延伸螢幕：收到 {} 的畫面串流", from.ip())); }
             if frame != cur {
-                if !parts.is_empty() && frame > cur { need_key = true; } // 上一格沒收齊：畫面壞了，要關鍵畫格
+                if !parts.is_empty() && frame > cur { need_key = true; n_broken += 1; } // 上一格沒收齊：畫面壞了，要關鍵畫格
                 // 舊的封包就丟；但主控重開串流時編號會從頭算：關鍵畫格或停了一秒以上就當新串流
                 let restart = buf[3] & 1 != 0 || gap > Duration::from_secs(1);
                 if frame < cur && cur - frame < 1000 && !restart { continue; }
-                cur = frame; parts.clear(); cnt = c; key = buf[3] & 1 != 0; ts = t;
+                cur = frame; parts.clear(); parities.clear(); done = false; cnt = c; key = buf[3] & 1 != 0; ts = t;
             }
-            parts.insert(idx, buf[20..n].to_vec());
-            if parts.len() < cnt as usize { continue; }
+            if done { continue; }
+            if ty == 6 { parities.insert(idx, buf[20..n].to_vec()); } else { parts.insert(idx, buf[20..n].to_vec()); }
+            if parts.len() < cnt as usize {
+                if !fec_recover(&mut parts, &parities, cnt) || parts.len() < cnt as usize { continue; }
+                n_fixed += 1;
+            }
             // 收齊一格
             let mut data = Vec::with_capacity(parts.values().map(|v| v.len()).sum());
             for i in 0..cnt { if let Some(p) = parts.get(&i) { data.extend_from_slice(p); } }
             parts.clear();
+            parities.clear();
+            done = true;
+            n_full += 1;
             if need_key && !key {
+                n_wait += 1;
                 if last_req.elapsed() > Duration::from_millis(150) { let _ = sock.send_to(&header(3, 0, 0), from); last_req = Instant::now(); }
                 continue;
             }
@@ -164,6 +207,7 @@ pub fn start_receiver(shared: Shared) {
                 Ok(Some((w, h))) => {
                     dsum += t0.elapsed().as_secs_f32() * 1000.0;
                     nshown += 1;
+                    n_dec += 1;
                     // 交給畫面：舊的那張若還沒畫，就直接換掉（只顯示最新的，不排隊）
                     let mut f = rx.frame.lock().unwrap();
                     let old = f.replace(Frame { w, h, px: std::mem::take(&mut px), id: frame, ts });
@@ -174,6 +218,11 @@ pub fn start_receiver(shared: Shared) {
                 }
                 Ok(None) => {}
                 Err(_) => { need_key = true; }
+            }
+            if win5.elapsed() >= Duration::from_secs(5) {
+                let s = win5.elapsed().as_secs_f32();
+                shared.log(format!("延伸螢幕接收：收齊 {:.0}/s（其中 FEC 補回 {:.0}/s）、缺封包 {:.0}/s、等關鍵畫格丟掉 {:.0}/s、解碼 {:.0}/s", n_full as f32 / s, n_fixed as f32 / s, n_broken as f32 / s, n_wait as f32 / s, n_dec as f32 / s));
+                n_fixed = 0; n_full = 0; n_wait = 0; n_dec = 0; n_broken = 0; win5 = Instant::now();
             }
             if win.elapsed() >= Duration::from_secs(1) {
                 *rx.stat.lock().unwrap() = (nshown, if nshown > 0 { dsum / nshown as f32 } else { 0.0 });

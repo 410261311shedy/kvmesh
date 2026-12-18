@@ -620,8 +620,8 @@ impl Engine {
                 self.go_local(w / 2, h / 2);
                 return true;
             }
-            // 串流選單：Ctrl+Alt+M（游標在取得畫面的電腦上時）
-            if down && vk == 0x4D && ctrl && alt && !shift && !meta {
+            // 串流選單：Ctrl+Alt+S（M 已經是搶主控）（游標在取得畫面的電腦上時）
+            if down && vk == 0x53 && ctrl && alt && !shift && !meta {
                 let viewing = self.active.as_ref().map_or(false, |a| self.shared.lock().cfg.view_peers.contains(a));
                 if viewing || crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) {
                     let open = !crate::display::PANEL.load(std::sync::atomic::Ordering::SeqCst);

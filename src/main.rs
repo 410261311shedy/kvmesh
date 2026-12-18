@@ -236,13 +236,13 @@ impl App {
     }
 
     #[allow(deprecated)]
-    /// 串流中的浮動狀態列＋選單（像 Parsec）：主控端按 Ctrl+Alt+M 叫出，游標暫時回到本機
+    /// 串流中的浮動狀態列＋選單（像 Parsec）：主控端按 Ctrl+Alt+S 叫出，游標暫時回到本機
     fn stream_overlay(&mut self, ui: &mut egui::Ui) {
         use std::sync::atomic::Ordering::SeqCst;
         let ctx = ui.ctx().clone();
         let (is_master, peer) = { let st = self.shared.lock(); (st.is_master, st.active.clone().filter(|a| a != "本機")) };
         let open = display::MENU.load(SeqCst);
-        let key = if cfg!(target_os = "macos") { "Control+Option+M" } else { "Ctrl+Alt+M" };
+        let key = if cfg!(target_os = "macos") { "Control+Option+S" } else { "Ctrl+Alt+S" };
         // 貼著畫面的上緣（Mac 全螢幕時最上面是瀏海／選單列，放那裡會被擋）
         let full = if self.disp_rect.is_positive() { self.disp_rect } else { ctx.content_rect() };
         let name = peer.clone().unwrap_or_else(|| t!("對方").to_string());

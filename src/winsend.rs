@@ -92,14 +92,19 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
 
     // 送出執行緒：平滑送出要花時間，不能卡住下一張的擷取與編碼
     let (send_tx, send_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, bool, u64)>(3);
+    // 目前的目標碼率（bps）：送出速度跟著它走，不用設定的最高碼率（慢的網路一次灌太快會整串掉包）
+    let pace_rate = Arc::new(std::sync::atomic::AtomicU64::new((rate * 0.5).max(4e6) as u64));
     {
         let sock = sock.try_clone().ok()?;
         let stat = stat.clone();
+        let pace_rate = pace_rate.clone();
         std::thread::spawn(move || {
             crate::plat::boost_thread();
             while let Ok((data, fno, key, ts)) = send_rx.recv() {
                 let t = Instant::now();
-                send_frame(&sock, &data, fno, key, ts, rate);
+                // 用目前碼率的 2 倍送：一張畫格在大約半個畫格時間內送完，又不會一次灌爆
+                let r = pace_rate.load(Ordering::Relaxed) as f64 * 2.0 / 3.0;
+                send_frame(&sock, &data, fno, key, ts, r.max(2e6));
                 stat.lock().unwrap().send += t.elapsed().as_secs_f64() * 1000.0;
             }
         });
@@ -126,6 +131,9 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let mut fit_tried = false;
         // 從用途的起始碼率開始，依網路升降
         let (mut cur_rate, mut calm) = ((rate * 0.5).max(4e6), 0u32);
+        // 目前硬體編碼器建立時用的碼率
+        let mut enc_rate = cur_rate;
+        let mut base_lat = f64::MAX;
         while !st.load(Ordering::SeqCst) {
             let tick = Instant::now();
             stat.lock().unwrap().loops += 1;
@@ -179,6 +187,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     .intra_frame_period(IntraFramePeriod::from_num_frames((fps * 10.0) as u32))
                     .qp(QpRange::new(10, 36)) // 不讓畫質掉到糊成一片：字要清楚
                     .num_threads(4);
+                enc_rate = cur_rate;
                 match crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32) {
                     Ok(e) => { sh.log(format!("投屏：使用硬體編碼（{}）", e.name)); enc = Some(Enc::Hw(e)); }
                     Err(err) => {
@@ -252,9 +261,17 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 let mut s = stat.lock().unwrap();
                 let e2e = if s.e2e_n > 0 { s.e2e_sum / s.e2e_n as f64 - s.rtt / 2.0 } else { -1.0 };
                 // 自動調碼率：掉包或延遲明顯變大 → 降 30%；連續 3 秒穩定 → 升 10%（上限是用途的最高碼率）
-                if s.loss > 0 || (e2e > 0.0 && e2e > 120.0) { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
+                // 延遲基準：這條連線目前看過的最低延遲（慢慢往上放，網路變慢時基準也會跟上）
+                if e2e > 0.0 { base_lat = base_lat.min(e2e) * 0.98 + e2e.min(base_lat * 1.5) * 0.02; }
+                let congested = s.loss > 0 || (e2e > 0.0 && e2e > base_lat + 60.0);
+                if congested { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
                 else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
-                if let Some(Enc::Hw(e)) = &enc { e.set_rate(cur_rate as u32); }
+                pace_rate.store(cur_rate as u64, Ordering::Relaxed);
+                if let Some(Enc::Hw(e)) = &enc {
+                    // 有些硬體編碼器（NVIDIA）串流中改碼率不會生效：差距大就重建編碼器
+                    if (cur_rate / enc_rate - 1.0).abs() > 0.4 { enc = None; enc_rate = cur_rate; }
+                    else { e.set_rate(cur_rate as u32); }
+                }
                 let n = s.frames.max(1) as f64;
                 let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={}",
                     s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops);
@@ -277,16 +294,38 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
 fn send_frame(sock: &UdpSocket, data: &[u8], fno: u32, key: bool, ts: u64, rate: f64) {
     const CHUNK: usize = 1180;
     let cnt = data.len().div_ceil(CHUNK);
-    let pace = (CHUNK * 8) as f64 / (rate * 3.0);
+    let pace = (CHUNK * 8) as f64 / (rate * 3.0) * crate::display::FEC_G as f64 / (crate::display::FEC_G + 1) as f64;
     let t0 = Instant::now();
     let mut pkt = Vec::with_capacity(20 + CHUNK);
+    // 前向錯誤更正：每 FEC_G 個封包後面多送一個同位封包（type 6，idx = 組號）。
+    // 同一組掉一個封包，收端可以自己補回來，不用等關鍵畫格（網路掉一包畫面就卡一秒的主因）
+    let g = crate::display::FEC_G;
+    let mut parity = vec![0u8; 2 + CHUNK];
+    let mut sent = 0usize;
+    let pace_wait = |n: usize| {
+        let due = Duration::from_secs_f64(n as f64 * pace);
+        if let Some(wait) = due.checked_sub(t0.elapsed()) { if wait > Duration::from_micros(200) { std::thread::sleep(wait); } }
+    };
     for (i, part) in data.chunks(CHUNK).enumerate() {
         pkt.clear();
         pkt.extend_from_slice(&header(1, key as u8, fno, i as u16, cnt as u16, ts));
         pkt.extend_from_slice(part);
         let _ = sock.send(&pkt);
-        let due = Duration::from_secs_f64((i + 1) as f64 * pace);
-        if let Some(wait) = due.checked_sub(t0.elapsed()) { if wait > Duration::from_micros(200) { std::thread::sleep(wait); } }
+        sent += 1;
+        pace_wait(sent);
+        crate::display::fec_add(&mut parity, part);
+        // 一組滿了或最後一包：送出這組的同位封包（只有一包的畫格不用）
+        if (i + 1) % g == 0 || i + 1 == cnt {
+            if cnt > 1 {
+                pkt.clear();
+                pkt.extend_from_slice(&header(6, key as u8, fno, (i / g) as u16, cnt as u16, ts));
+                pkt.extend_from_slice(&parity);
+                let _ = sock.send(&pkt);
+                sent += 1;
+                pace_wait(sent);
+            }
+            parity.iter_mut().for_each(|b| *b = 0);
+        }
     }
 }
 
@@ -303,20 +342,29 @@ fn downscale(src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut [u8], dw: u
         let x0 = (f as usize).min(w - 1);
         (x0 * 4, (x0 + 1).min(w - 1) * 4, ((f - x0 as f64) * 256.0) as u32)
     }).collect();
-    for y in 0..dh {
-        let f = ((y as f64 + 0.5) * h as f64 / dh as f64 - 0.5).max(0.0);
-        let y0 = (f as usize).min(h - 1);
-        let wy = ((f - y0 as f64) * 256.0) as u32;
-        let (r0, r1) = (&src[y0 * pitch..], &src[(y0 + 1).min(h - 1) * pitch..]);
-        let out = &mut dst[y * dw * 4..(y + 1) * dw * 4];
-        for (x, &(a, b, wx)) in xs.iter().enumerate() {
-            for c in 0..4 {
-                let top = r0[a + c] as u32 * (256 - wx) + r0[b + c] as u32 * wx;
-                let bot = r1[a + c] as u32 * (256 - wx) + r1[b + c] as u32 * wx;
-                out[x * 4 + c] = ((top * (256 - wy) + bot * wy) >> 16) as u8;
-            }
+    // 分 8 條執行緒，各做一段連續的列（單執行緒時 2560×1440 縮小要 20～30ms，是最大的延遲來源）
+    let per = dh.div_ceil(8).max(1);
+    let xs = &xs;
+    std::thread::scope(|sc| {
+        for (i, chunk) in dst[..dw * dh * 4].chunks_mut(per * dw * 4).enumerate() {
+            sc.spawn(move || {
+                for (r, out) in chunk.chunks_mut(dw * 4).enumerate() {
+                    let y = i * per + r;
+                    let f = ((y as f64 + 0.5) * h as f64 / dh as f64 - 0.5).max(0.0);
+                    let y0 = (f as usize).min(h - 1);
+                    let wy = ((f - y0 as f64) * 256.0) as u32;
+                    let (r0, r1) = (&src[y0 * pitch..], &src[(y0 + 1).min(h - 1) * pitch..]);
+                    for (x, &(a, b, wx)) in xs.iter().enumerate() {
+                        for c in 0..4 {
+                            let top = r0[a + c] as u32 * (256 - wx) + r0[b + c] as u32 * wx;
+                            let bot = r1[a + c] as u32 * (256 - wx) + r1[b + c] as u32 * wx;
+                            out[x * 4 + c] = ((top * (256 - wy) + bot * wy) >> 16) as u8;
+                        }
+                    }
+                }
+            });
         }
-    }
+    });
 }
 
 /// Desktop Duplication 不含游標：畫一個簡單的箭頭
