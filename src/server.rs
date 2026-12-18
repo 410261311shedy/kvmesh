@@ -148,6 +148,8 @@ pub fn view_now(name: &str) {
 /// 取得畫面時盯著串流視窗是否在前面：不在前面（滑到別的桌面、切程式）就把滑鼠鍵盤交回本機，
 /// 串流照常；回到串流視窗時再鎖回對方畫面。只要呼叫一次
 #[cfg(target_os = "macos")]
+static PANEL_WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn watch_focus() {
     std::thread::spawn(|| {
         use std::sync::atomic::Ordering::SeqCst;
@@ -157,14 +159,18 @@ pub fn watch_focus() {
             let viewing_here = { let e = e.lock().unwrap(); e.viewing.is_some() && e.active == e.viewing };
             let away = crate::display::AWAY.load(SeqCst);
             if !viewing_here { if away { crate::display::AWAY.store(false, SeqCst); } continue; }
-            let front = plat::app_active();
+            // 在前面＝程式是前景、而且串流視窗真的佔滿眼前（不是在任務控制縮圖、也不是切到別的桌面）
+            let front = plat::app_active() && plat::stream_visible();
             if !front && !away {
                 crate::display::AWAY.store(true, SeqCst);
+                PANEL_WAS.store(crate::display::PANEL.load(SeqCst), SeqCst);
                 let mut e = e.lock().unwrap();
                 e.shared.log("取得畫面：串流視窗不在前面，滑鼠鍵盤先交回本機");
                 e.set_menu(true);
             } else if front && away {
                 crate::display::AWAY.store(false, SeqCst);
+                // 離開前選單是開著的：回來時選單照樣開著、游標留在本機，可以繼續點
+                if PANEL_WAS.load(SeqCst) { continue; }
                 let (x, y) = plat::cursor();
                 { e.lock().unwrap().shared.log("取得畫面：回到串流視窗，滑鼠鎖回對方畫面"); }
                 resume_at(x as f32, y as f32);
@@ -591,6 +597,9 @@ impl Engine {
 
     fn go_local(&mut self, x: i32, y: i32) {
         crate::display::MENU.store(false, std::sync::atomic::Ordering::SeqCst);
+        // 選單展開狀態也要清掉：不然下次取得畫面時靈動島還是展開的、游標又被鎖住，點不到也收不回
+        crate::display::PANEL.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::display::AWAY.store(false, std::sync::atomic::Ordering::SeqCst);
         let old = self.active.take();
         let c = self.casting.clone();
         self.cast_follow(c, None);
@@ -725,7 +734,9 @@ impl Engine {
                         let p = *crate::display::PILL_RECT.lock().unwrap();
                         plat::warp((p[0] + p[2] / 2.0) as i32, (p[1] + p[3] / 2.0) as i32);
                     } else {
-                        self.set_menu(false);
+                        // 收合：選單狀態不一致（例如重新連線後）時也一定收得回去
+                        crate::display::PANEL.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) { self.set_menu(false); }
                     }
                     return true;
                 }

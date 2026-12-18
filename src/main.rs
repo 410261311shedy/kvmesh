@@ -227,18 +227,23 @@ impl App {
         if !on { return false; }
         // 選單列剛隱藏時 macOS 還會把視窗限制在選單列下面：前幾個畫面持續把視窗推到最上面
         #[cfg(target_os = "macos")]
-        if self.disp_fix > 0 {
-            self.disp_fix -= 1;
+        {
+            // 任務控制、切桌面回來時 macOS 可能把視窗挪開：串流期間視窗不在螢幕原點就拉回來蓋滿
             let (w, h) = plat::screen_size();
-            if ctx.input(|i| i.viewport().outer_rect).map_or(true, |r| r.min.y.abs() > 0.5) {
+            let off = ctx.input(|i| i.viewport().outer_rect).map_or(true, |r| r.min.x.abs() > 0.5 || r.min.y.abs() > 0.5 || (r.width() - w as f32).abs() > 1.0);
+            if self.disp_fix > 0 { self.disp_fix -= 1; }
+            if off && (self.disp_fix > 0 || plat::app_active()) {
+                plat::set_kiosk(true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(0.0, 0.0)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w as f32, h as f32)));
+                ctx.request_repaint();
             }
-            ctx.request_repaint();
         }
         let Some(rx) = display::rx() else { return false };
         // 每次畫面更新畫一張；後面還有排隊的就馬上要求下一次更新
-        let (fresh, more) = { let mut q = rx.frame.lock().unwrap(); let f = q.pop_front(); (f, !q.is_empty()) };
+        // 遊戲模式：只畫最新的一張（排隊的舊畫格直接丟），操作到畫面的延遲最短；平常照順序畫比較順
+        let latest = self.shared.lock().game;
+        let (fresh, more) = { let mut q = rx.frame.lock().unwrap(); if latest { while q.len() > 1 { q.pop_front(); } } let f = q.pop_front(); (f, !q.is_empty()) };
         if more { ctx.request_repaint(); }
         let mut shown = None;
         // 量：兩次畫面更新的間隔、上傳畫格到顯示卡花的時間
@@ -435,6 +440,21 @@ impl App {
                             for v in [0u8, 1, 2] { changed |= ui.selectable_value(&mut self.cfg.disp_audio, v, audio_label(v)).changed(); }
                         });
                         ui.end_row();
+                    });
+                    // 遊戲：在這裡直接開關遊戲模式、把這台設成遊戲電腦、效能浮層
+                    cui.add_space(6.0);
+                    cui.label(egui::RichText::new(t!("遊戲")).size(12.0).color(Color32::from_gray(160)));
+                    cui.horizontal_wrapped(|ui| {
+                        let g = self.shared.lock().game;
+                        if ui.add(egui::Button::selectable(g, if g { t!("遊戲模式：開") } else { t!("遊戲模式：關") })).clicked() { server::set_game_from_ui(!g); }
+                        if let Some(v) = server::viewing() {
+                            let mut on = self.cfg.game_peers.contains(&v);
+                            if ui.checkbox(&mut on, t!("設為遊戲電腦")).changed() {
+                                if on { self.cfg.game_peers.push(v.clone()); self.cfg.display_peers.retain(|x| x != &v); } else { self.cfg.game_peers.retain(|x| x != &v); }
+                                hud_changed = true;
+                            }
+                        }
+                        if ui.checkbox(&mut self.cfg.overlay_on, t!("效能浮層")).changed() { hud_changed = true; }
                     });
                     cui.add_space(6.0);
                     cui.label(egui::RichText::new(t!("收合時顯示")).size(12.0).color(Color32::from_gray(160)));

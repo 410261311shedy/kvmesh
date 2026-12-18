@@ -64,6 +64,8 @@ pub static TABLE: &[(&str, [&str; 4])] = &[
     ("解析度 900p，網路差也順；適合打字、一般操作", ["900p so it stays smooth on a poor network. Good for typing and everyday use", "900pで、回線が悪くてもなめらか。文字入力や普段の操作に", "900p로 네트워크가 나빠도 부드럽게. 타이핑과 일반 작업에 적합", "900p para ir fluido con mala red. Ideal para escribir y uso diario"]),
     ("碼率", ["Bitrate", "ビットレート", "비트레이트", "Tasa de bits"]),
     ("聲音", ["Audio", "音声", "오디오", "Audio"]),
+    ("遊戲模式：開", ["Game mode: on", "ゲームモード：オン", "게임 모드: 켜짐", "Modo juego: sí"]),
+    ("設為遊戲電腦", ["Game PC", "ゲームPCにする", "게임 PC로 지정", "PC de juego"]),
     ("張數", ["FPS", "FPS", "FPS", "FPS"]),
     ("延遲", ["Latency", "遅延", "지연", "Latencia"]),
     ("網路來回", ["Round trip", "往復時間", "왕복 시간", "Ida y vuelta"]),

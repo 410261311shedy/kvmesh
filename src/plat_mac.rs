@@ -362,6 +362,49 @@ pub fn notch() -> (f32, f32, f32) {
     }
 }
 
+/// 串流視窗是不是真的在眼前：在目前的桌面上、而且佔滿畫面。
+/// 任務控制（向上掃）時視窗會縮成縮圖；切到別的桌面時它不在畫面上。這兩種都算「不在眼前」。
+pub fn stream_visible() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGWindowListCopyWindowInfo(opt: u32, rel: u32) -> Ref;
+        fn CGRectMakeWithDictionaryRepresentation(d: Ref, r: *mut CGRect) -> bool;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(a: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
+        fn CFDictionaryGetValue(d: Ref, k: Ref) -> Ref;
+        fn CFNumberGetValue(n: Ref, ty: isize, out: *mut i32) -> bool;
+        fn CFRelease(r: Ref);
+    }
+    #[repr(C)] #[derive(Default)] struct CGRect { x: f64, y: f64, w: f64, h: f64 }
+    unsafe {
+        let key = |s: &[u8]| CFStringCreateWithCString(std::ptr::null_mut(), s.as_ptr() as *const i8, 0x08000100);
+        let (kpid, klayer, kbounds) = (key(b"kCGWindowOwnerPID\0"), key(b"kCGWindowLayer\0"), key(b"kCGWindowBounds\0"));
+        let me = std::process::id() as i32;
+        let (sw, _) = screen_size();
+        let list = CGWindowListCopyWindowInfo(1, 0); // 只列畫面上看得到的
+        let mut ok = false;
+        if !list.is_null() {
+            for i in 0..CFArrayGetCount(list) {
+                let d = CFArrayGetValueAtIndex(list, i);
+                let (mut pid, mut layer) = (0i32, -1i32);
+                let p = CFDictionaryGetValue(d, kpid);
+                if p.is_null() || !CFNumberGetValue(p, 3, &mut pid) || pid != me { continue; }
+                let l = CFDictionaryGetValue(d, klayer);
+                if l.is_null() || !CFNumberGetValue(l, 3, &mut layer) || layer != 0 { continue; }
+                let b = CFDictionaryGetValue(d, kbounds);
+                let mut r = CGRect::default();
+                if !b.is_null() && CGRectMakeWithDictionaryRepresentation(b, &mut r) && r.w >= sw as f64 * 0.9 { ok = true; break; }
+            }
+            CFRelease(list);
+        }
+        for k in [kpid, klayer, kbounds] { CFRelease(k); }
+        ok
+    }
+}
+
 /// 串流時：隱藏選單列和 Dock（只在 KVMesh 是前景程式時有效，切走就自動恢復）
 pub fn set_kiosk(on: bool) {
     unsafe {
