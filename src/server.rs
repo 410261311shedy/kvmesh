@@ -87,6 +87,33 @@ pub fn stream_menu(open: bool) {
     if let Some(e) = ENGINE.get() { e.lock().unwrap().set_menu(open); }
 }
 
+/// 游標離開浮動列／選單：回到對方畫面上對應的位置繼續操作
+pub fn resume_at(x: f32, y: f32) {
+    if let Some(e) = ENGINE.get() {
+        let mut e = e.lock().unwrap();
+        let Some(a) = e.active.clone() else { return };
+        let Some((w, h, ox, oy)) = e.clients.get(&a).map(|c| (c.w as f64, c.h as f64, c.ox, c.oy)) else { return };
+        let (mut vx, mut vy) = crate::display::to_remote(x, y, w, h);
+        // 還在浮動列上（例如按 Esc 關掉）：放到浮動列下方，免得馬上又被交回本機
+        let p = *crate::display::PILL_RECT.lock().unwrap();
+        if crate::display::on_pill(x, y) { vy = crate::display::to_remote(x, p[1] + p[3] + 12.0, w, h).1; }
+        vx = vx.clamp(0.0, w - 1.0);
+        e.vx = vx; e.vy = vy;
+        e.set_menu(false);
+        let c = e.clients.get(&a).map(|c| c.tx.clone());
+        if let Some(tx) = c { let _ = tx.send(Msg::Pos { x: vx as i32 + ox, y: vy as i32 + oy }); }
+    }
+}
+
+/// 串流選單「回到 Mac」：離開對方，游標回到本機原來的位置
+pub fn leave_to_local(x: i32, y: i32) {
+    if let Some(e) = ENGINE.get() {
+        let mut e = e.lock().unwrap();
+        if let Some(c) = e.active.as_ref().and_then(|a| e.clients.get(a)) { let _ = c.tx.send(Msg::Leave { to_ip: None }); }
+        e.go_local(x, y);
+    }
+}
+
 /// 串流選單改了設定：重新開始串流套用
 pub fn recast() {
     if let Some(e) = ENGINE.get() {
@@ -448,6 +475,9 @@ impl Engine {
         // 只有游標在別台時才需要暫停；在本機時選單本來就點得到
         if open && self.active.is_none() { return; }
         crate::display::MENU.store(open, SeqCst);
+        *crate::display::MENU_AT.lock().unwrap() = if open { Some(Instant::now()) } else { None };
+        self.shared.log(format!("串流選單：{}（vx={:.0} vy={:.0} pill={:?} view={:?}）", if open { "交回本機游標" } else { "回到遠端" }, self.vx, self.vy, *crate::display::PILL_RECT.lock().unwrap(), *crate::display::VIEW_RECT.lock().unwrap()));
+        if !open { crate::display::PANEL.store(false, SeqCst); }
         if self.active.is_some() {
             if open {
                 // 放開對方那邊按著的修飾鍵（叫出選單的 Ctrl+Alt）
@@ -584,8 +614,16 @@ impl Engine {
             if down && vk == 0x4D && ctrl && alt && !shift && !meta {
                 let viewing = self.active.as_ref().map_or(false, |a| self.shared.lock().cfg.view_peers.contains(a));
                 if viewing || crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) {
-                    let open = !crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst);
-                    self.set_menu(open);
+                    let open = !crate::display::PANEL.load(std::sync::atomic::Ordering::SeqCst);
+                    if open {
+                        self.set_menu(true);
+                        crate::display::PANEL.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // 游標放在面板上方的浮動列，馬上就能點
+                        let p = *crate::display::PILL_RECT.lock().unwrap();
+                        plat::warp((p[0] + p[2] / 2.0) as i32, (p[1] + p[3] / 2.0) as i32);
+                    } else {
+                        self.set_menu(false);
+                    }
                     return true;
                 }
             }
@@ -667,6 +705,14 @@ impl Engine {
                 }
                 let (x, y) = (self.vx as i32 + ox, self.vy as i32 + oy);
                 self.fast(&cur, Msg::Pos { x, y });
+                // 取得畫面中，游標碰到上緣的浮動列：交回本機游標，讓浮動列可以直接點（像 Parsec）
+                if self.shared.lock().cfg.view_peers.contains(&cur) {
+                    let (lx, ly) = crate::display::to_local(self.vx, self.vy, cw, ch);
+                    if crate::display::on_pill(lx, ly) {
+                        self.set_menu(true);
+                        plat::warp(lx as i32, ly as i32);
+                    }
+                }
             }
             Ev::Btn { b, down } => self.fast(&cur, Msg::Btn { b, down }),
             Ev::Wheel { dx, dy } => self.fast(&cur, Msg::Wheel { dx, dy }),

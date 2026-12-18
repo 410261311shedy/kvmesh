@@ -165,6 +165,17 @@ pub fn start_capture(cb: Cb) -> Result<(), String> {
     }
 }
 
+/// 目前游標位置（點座標）
+pub fn cursor() -> (i32, i32) {
+    unsafe {
+        let e = CGEventCreate(std::ptr::null_mut());
+        if e.is_null() { return (0, 0); }
+        let p = CGEventGetLocation(e);
+        CFRelease(e);
+        (p.x as i32, p.y as i32)
+    }
+}
+
 pub fn screen_size() -> (i32, i32) {
     let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
     (r.s.w as i32, r.s.h as i32)

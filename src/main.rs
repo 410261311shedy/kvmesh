@@ -198,6 +198,7 @@ impl App {
             let s = (full.width() / tw as f32).min(full.height() / th as f32);
             let dst = egui::Rect::from_center_size(full.center(), Vec2::new(tw as f32 * s, th as f32 * s));
             self.disp_rect = dst;
+            *display::VIEW_RECT.lock().unwrap() = [dst.left(), dst.top(), dst.width(), dst.height()];
             ui.painter().image(t.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         }
         // 量畫面間隔（卡頓）
@@ -243,13 +244,29 @@ impl App {
                         ui.add(egui::Label::new(egui::RichText::new(label).color(Color32::WHITE).size(13.0)).sense(egui::Sense::click()))
                     }).inner
             }).inner;
+        let pr = pill.rect.expand2(Vec2::new(14.0, 6.0));
+        *display::PILL_RECT.lock().unwrap() = [pr.left(), pr.top(), pr.width(), pr.height()];
+        let panel = display::PANEL.load(SeqCst);
         if pill.clicked() {
-            if is_master { server::stream_menu(!open); } else { display::MENU.store(!open, SeqCst); }
+            if is_master && !display::MENU.load(SeqCst) { server::stream_menu(true); }
+            if !is_master { display::MENU.store(true, SeqCst); }
+            display::PANEL.store(!panel, SeqCst);
         }
-        if !display::MENU.load(SeqCst) { return; }
+        // 用系統的游標位置：游標剛被移過來時 egui 還沒收到移動事件，位置是舊的
+        let pointer = { let (x, y) = plat::cursor(); Some(egui::pos2(x as f32, y as f32)) };
+        let settled = display::MENU_AT.lock().unwrap().map_or(true, |t| t.elapsed().as_millis() > 250);
+        // 游標只是停在浮動列（面板沒展開）：一離開浮動列就回到對方畫面繼續操作
+        if is_master && display::MENU.load(SeqCst) && !display::PANEL.load(SeqCst) {
+            if let Some(p) = pointer { if settled && !display::on_pill(p.x, p.y) { server::resume_at(p.x, p.y); } }
+            ctx.request_repaint();
+            return;
+        }
+        if !display::PANEL.load(SeqCst) { return; }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
         let mut close = false;
         let mut changed = false;
         let mut stop = false;
+        let mut home = false;
         egui::Area::new(egui::Id::new("kv_menu")).order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(full.center().x - 170.0, full.top() + 50.0))
             .show(&ctx, |ui| {
@@ -285,6 +302,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui.button(t!("繼續操作（Esc）")).clicked() { close = true; }
+                        if is_master && peer.is_some() && ui.button(t!("回到本機")).clicked() { home = true; }
                         if is_master && peer.is_some() && ui.button(t!("停止取得畫面")).clicked() { stop = true; }
                     });
                 });
@@ -294,14 +312,19 @@ impl App {
             self.commit();
             server::recast();
         }
-        if stop {
+        if home {
+            let (w, h) = plat::screen_size();
+            server::leave_to_local(w / 2, h / 2);
+        } else if stop {
             if let Some(p) = &peer {
                 self.cfg.view_peers.retain(|v| v != p);
                 self.commit();
                 server::stop_view(p);
             }
         } else if close {
-            if is_master { server::stream_menu(false); } else { display::MENU.store(false, SeqCst); }
+            if is_master {
+                match pointer { Some(p) => server::resume_at(p.x, p.y), None => server::stream_menu(false) }
+            } else { display::MENU.store(false, SeqCst); display::PANEL.store(false, SeqCst); }
         }
     }
 

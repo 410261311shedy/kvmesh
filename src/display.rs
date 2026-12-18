@@ -46,6 +46,31 @@ pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 串流選單開著（主控端：暫停把鍵鼠送到對方，游標回到本機可以點選單）
 pub static MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 選單面板展開中（MENU 開著但面板沒展開 = 游標只是停在浮動列上）
+/// 交回本機游標的時間（剛交回時不要馬上判斷「離開浮動列」）
+pub static MENU_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+pub static PANEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 介面每一幀更新：串流畫面、浮動列在本機螢幕上的位置 [x, y, w, h]（點座標）
+pub static VIEW_RECT: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
+pub static PILL_RECT: std::sync::Mutex<[f32; 4]> = std::sync::Mutex::new([0.0; 4]);
+#[allow(dead_code)]
+fn in_rect(r: [f32; 4], x: f32, y: f32, pad: f32) -> bool { r[2] > 0.0 && x >= r[0] - pad && x <= r[0] + r[2] + pad && y >= r[1] - pad && y <= r[1] + r[3] + pad }
+/// 遠端座標（0..w, 0..h）對應到本機畫面上的點
+pub fn to_local(vx: f64, vy: f64, w: f64, h: f64) -> (f32, f32) {
+    let v = *VIEW_RECT.lock().unwrap();
+    (v[0] + (vx / w) as f32 * v[2], v[1] + (vy / h) as f32 * v[3])
+}
+/// 本機畫面上的點對應回遠端座標
+pub fn to_remote(x: f32, y: f32, w: f64, h: f64) -> (f64, f64) {
+    let v = *VIEW_RECT.lock().unwrap();
+    if v[2] <= 0.0 { return (w / 2.0, h / 2.0); }
+    ((((x - v[0]) / v[2]) as f64 * w).clamp(0.0, w - 1.0), (((y - v[1]) / v[3]) as f64 * h).clamp(0.0, h - 1.0))
+}
+/// 在浮動列上：浮動列上方（往上推過頭、瀏海那一條）也算，只有往下或往左右離開才算離開
+pub fn on_pill(x: f32, y: f32) -> bool {
+    let r = *PILL_RECT.lock().unwrap();
+    r[2] > 0.0 && x >= r[0] - 2.0 && x <= r[0] + r[2] + 2.0 && y <= r[1] + r[3] + 2.0
+}
 
 /// 有串流進來（2 秒內有畫面）
 pub fn receiving() -> bool {
