@@ -664,7 +664,9 @@ impl Engine {
             self.vy = y;
             let _ = self.clients[&to].tx.send(Msg::Enter);
             self.fast(&to, Msg::Pos { x: x as i32 + ox, y: y as i32 + oy });
-            let auto_game = self.shared.lock().cfg.game_peers.contains(&to);
+            // 遊戲電腦只在「取得畫面」時自動鎖定：滑鼠不小心碰到螢幕邊緣滑過去時不鎖，
+            // 不然游標會被困在另一台，本機什麼都點不到
+            let auto_game = self.shared.lock().cfg.game_peers.contains(&to) && self.viewing.as_ref() == Some(&to);
             self.shared.lock().active = Some(to.clone());
             if auto_game {
                 self.set_game(true);

@@ -110,12 +110,15 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let sock = sock.try_clone().ok()?;
         let stat = stat.clone();
         let pace_rate = pace_rate.clone();
+        let gsh = shared.clone();
         std::thread::spawn(move || {
             crate::plat::boost_thread();
             while let Ok((data, fno, key, ts)) = send_rx.recv() {
                 let t = Instant::now();
                 // 用目前碼率的 3 倍送，但至少 20 Mbps：碼率低時關鍵畫格不能慢慢送（會多好幾百毫秒延遲）
-                let r = (pace_rate.load(Ordering::Relaxed) as f64 * 3.0).max(20e6) / 3.0;
+                // 遊戲模式：至少 200 Mbps，一張幾乎一次送完（省掉約 5 ms），偶爾掉的靠 FEC 補
+                let floor = if gsh.lock().game { 200e6 } else { 20e6 };
+                let r = (pace_rate.load(Ordering::Relaxed) as f64 * 3.0).max(floor) / 3.0;
                 send_frame(&sock, &data, fno, key, ts, r);
                 stat.lock().unwrap().send += t.elapsed().as_secs_f64() * 1000.0;
             }

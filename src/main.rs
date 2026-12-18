@@ -632,7 +632,7 @@ impl App {
                         server::view_now(n);
                         ui.close();
                     }
-                    if ui.checkbox(&mut is_game, t!("遊戲電腦（游標進入後自動鎖定）")).changed() {
+                    if ui.checkbox(&mut is_game, t!("遊戲電腦（取得畫面時自動鎖定）")).changed() {
                         if is_game { self.cfg.game_peers.push(n.clone()); self.cfg.display_peers.retain(|g| g != n); } else { self.cfg.game_peers.retain(|g| g != n); }
                         ui.close();
                     }
@@ -934,7 +934,7 @@ impl App {
             });
             hint(ui, &t!("游標鎖在一台電腦，送原始相對移動、走最快的通道，FPS 遊戲可用。快捷鍵 {}", hk_game));
         });
-        section(ui, t!("遊戲電腦（游標一進去就自動鎖定）"));
+        section(ui, t!("遊戲電腦（取得畫面時自動鎖定）"));
         let names: Vec<String> = { let st = self.shared.lock(); let mut v: Vec<_> = st.peers.keys().filter(|n| **n != st.cfg.name).cloned().collect(); v.sort(); v };
         if names.is_empty() { hint(ui, t!("還沒有找到其他電腦")); }
         for n in names {
@@ -1196,7 +1196,9 @@ fn main() {
             let fps = a.get(i + 2).cloned().unwrap_or_else(|| "120".into());
             plat::init();
             let shared = Shared::new(load_config());
-            shared.log(format!("編碼測試開始：{secs} 秒、{fps} fps"));
+            // 第三個參數 game：模擬遊戲模式（一張一次送完）
+            if a.get(i + 3).map_or(false, |v| v == "game") { shared.lock().game = true; }
+            shared.log(format!("編碼測試開始：{secs} 秒、{fps} fps、遊戲模式 {}", shared.lock().game));
             let args: Vec<String> = ["--fps", &fps, "--mbps", "20", "--start", "10", "--maxpx", "2073600", "--idle", "200", "--nocursor"].iter().map(|v| v.to_string()).collect();
             let s = winsend::start(&shared, "測試", std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), &args);
             std::thread::sleep(std::time::Duration::from_secs(secs));
