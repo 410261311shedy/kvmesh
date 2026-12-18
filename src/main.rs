@@ -11,6 +11,8 @@ mod mfdec;
 mod d3dview;
 #[cfg(windows)]
 mod winsend;
+#[cfg(windows)]
+mod mfenc;
 mod fast;
 mod files;
 mod plat;

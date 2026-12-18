@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Dxgi::*;
 
 pub struct Sender { stop: Arc<AtomicBool> }
 
+/// 硬體編碼優先，開不起來才用 openh264
+enum Enc { Hw(crate::mfenc::MfEncoder), Sw(Encoder) }
+
 impl Drop for Sender {
     fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
 }
@@ -40,7 +43,7 @@ fn header(ty: u8, flags: u8, frame: u32, idx: u16, cnt: u16, ts: u64) -> [u8; 20
 }
 
 #[derive(Default)]
-struct Stat { frames: u32, bytes: usize, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32 }
+struct Stat { frames: u32, bytes: usize, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32, cap: f64, conv: f64, enc: f64, send: f64, miss: u32, loops: u32 }
 
 pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option<Sender> {
     let fps = arg(args, "--fps", 60.0).clamp(5.0, 60.0);
@@ -83,13 +86,28 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         });
     }
 
+    // 送出執行緒：平滑送出要花時間，不能卡住下一張的擷取與編碼
+    let (send_tx, send_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, bool, u64)>(3);
+    {
+        let sock = sock.try_clone().ok()?;
+        let stat = stat.clone();
+        std::thread::spawn(move || {
+            crate::plat::boost_thread();
+            while let Ok((data, fno, key, ts)) = send_rx.recv() {
+                let t = Instant::now();
+                send_frame(&sock, &data, fno, key, ts, rate);
+                stat.lock().unwrap().send += t.elapsed().as_secs_f64() * 1000.0;
+            }
+        });
+    }
     let sh = shared.clone();
     let name = peer.to_string();
     let st = stop.clone();
     std::thread::spawn(move || {
         crate::plat::boost_thread();
         let mut dup: Option<Dup> = None;
-        let (mut enc, mut ew, mut eh) = (None::<Encoder>, 0usize, 0usize);
+        let (mut enc, mut ew, mut eh) = (None::<Enc>, 0usize, 0usize);
+        let mut nv12: Vec<u8> = Vec::new();
         let mut full: Vec<u8> = Vec::new();
         let mut small: Vec<u8> = Vec::new();
         let mut yuv = YUVBuffer::new(2, 2);
@@ -98,8 +116,12 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let interval = Duration::from_secs_f64(1.0 / fps);
         let mut warned = false;
         let mut nstat = 0u32;
+        let mut pending = false;
+        // 從用途的起始碼率開始，依網路升降
+        let (mut cur_rate, mut calm) = ((rate * 0.5).max(4e6), 0u32);
         while !st.load(Ordering::SeqCst) {
             let tick = Instant::now();
+            stat.lock().unwrap().loops += 1;
             if dup.is_none() {
                 match unsafe { Dup::new() } {
                     Ok(d) => {
@@ -118,7 +140,10 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 }
             }
             let d = dup.as_mut().unwrap();
-            let fresh = match unsafe { d.grab(interval.as_millis() as u32, &mut full) } {
+            let t_cap = Instant::now();
+            // 有畫面在等送出時，只等到下一個送出時間點
+            let wait = if pending { interval.saturating_sub(last_enc.elapsed()).as_millis().max(1) as u32 } else { interval.as_millis() as u32 };
+            let fresh = match unsafe { d.grab(wait, &mut full) } {
                 Ok(f) => f,
                 Err(_) => { dup = None; continue; } // 解析度改變、UAC 畫面等：重建
             };
@@ -137,51 +162,89 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     .intra_frame_period(IntraFramePeriod::from_num_frames((fps * 10.0) as u32))
                     .qp(QpRange::new(10, 36)) // 不讓畫質掉到糊成一片：字要清楚
                     .num_threads(4);
-                match Encoder::with_api_config(OpenH264API::from_source(), cfg) {
-                    Ok(e) => enc = Some(e),
-                    Err(e) => { sh.log(t!("無法建立硬體編碼器 {}", e)); return; }
+                match crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32) {
+                    Ok(e) => { sh.log(format!("投屏：使用硬體編碼（{}）", e.name)); enc = Some(Enc::Hw(e)); }
+                    Err(err) => {
+                        sh.log(format!("投屏：硬體編碼無法使用（{err}），改用軟體編碼"));
+                        match Encoder::with_api_config(OpenH264API::from_source(), cfg) {
+                            Ok(e) => enc = Some(Enc::Sw(e)),
+                            Err(e) => { sh.log(t!("無法建立硬體編碼器 {}", e)); return; }
+                        }
+                    }
                 }
                 yuv = YUVBuffer::new(ew, eh);
                 small = vec![0; ew * eh * 4];
                 need_key.store(true, Ordering::SeqCst);
                 sh.log(t!("延伸螢幕 {}：已開始串流（{}×{}）。在「系統設定 → 顯示器」可調整位置", name, ew, eh));
             }
-            if fresh { have = true; }
+            let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
+            if fresh { have = true; pending = true; }
             let key = need_key.load(Ordering::SeqCst);
             // 畫面沒變：只在要關鍵畫格或超過靜止重送間隔時重送
-            if !have || !(fresh || key || last_enc.elapsed() >= idle) { continue; }
-            if fresh || small.is_empty() {
+            if !have || !(pending || key || last_enc.elapsed() >= idle) { continue; }
+            // 不超過設定的幀率：太早到的新畫面先留著（pending），時間到再送，不要丟掉
+            if !key && last_enc.elapsed() < interval.mul_f64(0.9) { continue; }
+            let t_conv = Instant::now();
+            if pending || small.is_empty() {
+                pending = false;
                 downscale(&full, w, h, d.pitch, &mut small, ew, eh);
                 let (cx, cy) = crate::plat::cursor();
                 let (rx, ry) = ((cx - d.ox) as f64, (cy - d.oy) as f64);
                 if rx >= 0.0 && ry >= 0.0 && rx < w as f64 && ry < h as f64 {
                     draw_cursor(&mut small, ew, eh, (rx * ew as f64 / w as f64) as i64, (ry * eh as f64 / h as f64) as i64);
                 }
-                yuv.read_bgra8(BgraSliceU8::new(&small, (ew, eh)));
+                match enc { Some(Enc::Hw(_)) => crate::mfenc::bgra_to_nv12(&small, ew, eh, &mut nv12), _ => yuv.read_bgra8(BgraSliceU8::new(&small, (ew, eh))) }
             }
-            let e = enc.as_mut().unwrap();
-            if need_key.swap(false, Ordering::SeqCst) { e.force_intra_frame(); }
+            let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+            let t_enc = Instant::now();
             let ts = now_us();
-            let Ok(bs) = e.encode(&yuv) else { need_key.store(true, Ordering::SeqCst); continue };
-            let is_key = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
-            let data = bs.to_vec();
+            let force = need_key.swap(false, Ordering::SeqCst);
+            let (data, is_key) = match enc.as_mut().unwrap() {
+                Enc::Hw(e) => {
+                    if force { e.force_key(); }
+                    match e.encode(&nv12) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => { stat.lock().unwrap().miss += 1; last_enc = Instant::now(); continue; }
+                        Err(err) => { sh.log(format!("投屏：硬體編碼出錯（{err}），重建編碼器")); enc = None; continue; }
+                    }
+                }
+                Enc::Sw(e) => {
+                    if force { e.force_intra_frame(); }
+                    let Ok(bs) = e.encode(&yuv) else { need_key.store(true, Ordering::SeqCst); continue };
+                    (bs.to_vec(), matches!(bs.frame_type(), FrameType::IDR | FrameType::I))
+                }
+            };
             last_enc = Instant::now();
             if data.is_empty() { continue; }
             frame_no = frame_no.wrapping_add(1);
-            send_frame(&sock, &data, frame_no, is_key, ts, rate);
-            { let mut s = stat.lock().unwrap(); s.frames += 1; s.bytes += data.len(); }
+            let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+            let len = data.len();
+            // 送出排隊滿了（網路跟不上）：丟掉這張並要關鍵畫格，不要越積越慢
+            if send_tx.try_send((data, frame_no, is_key, ts)).is_err() { need_key.store(true, Ordering::SeqCst); continue; }
+            {
+                let mut s = stat.lock().unwrap();
+                s.frames += 1; s.bytes += len;
+                // 擷取時間只算有新畫面的那次（沒變化時是在等畫面，不算成本）
+                if fresh { s.cap += cap_ms; }
+                s.conv += conv_ms; s.enc += enc_ms;
+            }
             // 每秒：Ping、統計
             if last_stat.elapsed() >= Duration::from_secs(1) {
                 last_stat = Instant::now();
                 let _ = sock.send(&header(4, 0, 0, 0, 0, now_us()));
                 let mut s = stat.lock().unwrap();
                 let e2e = if s.e2e_n > 0 { s.e2e_sum / s.e2e_n as f64 - s.rtt / 2.0 } else { -1.0 };
-                let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{}",
-                    s.frames, s.bytes as f64 * 8.0 / 1e6, rate / 1e6, e2e, s.rtt, s.loss, ew, eh);
+                // 自動調碼率：掉包或延遲明顯變大 → 降 30%；連續 3 秒穩定 → 升 10%（上限是用途的最高碼率）
+                if s.loss > 0 || (e2e > 0.0 && e2e > 120.0) { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
+                else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
+                if let Some(Enc::Hw(e)) = &enc { e.set_rate(cur_rate as u32); }
+                let n = s.frames.max(1) as f64;
+                let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={}",
+                    s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops);
                 *s = Stat { rtt: s.rtt, ..Default::default() };
                 drop(s);
                 nstat += 1;
-                if nstat % 10 == 1 { sh.log(format!("投屏統計 {name}：{line}")); }
+                if nstat % 3 == 1 { sh.log(format!("投屏統計 {name}：{line}")); }
                 sh.lock().display_stat = Some(line);
                 sh.repaint();
             }
