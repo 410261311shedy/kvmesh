@@ -353,6 +353,7 @@ impl App {
         let mut stop = false;
         let mut home = false;
         let mut toggle = false;
+        let mut hud_changed = false;
         if !shown { return; }
         egui::Area::new(egui::Id::new("kv_island_area")).order(egui::Order::Foreground).fixed_pos(rect.min).show(&ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
@@ -374,7 +375,7 @@ impl App {
                 p.circle_filled(egui::pos2(nx - 10.0, cy), 4.0, dot.gamma_multiply(pill_a));
                 let fx = if has_notch { rx } else { r.right() - 16.0 };
                 let al = if has_notch { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER };
-                p.text(egui::pos2(fx, cy), al, format!("{fps:.0} fps"), egui::FontId::monospace(12.0), Color32::from_white_alpha((a as f32 * 0.8) as u8));
+                p.text(egui::pos2(fx, cy), al, hud_text(self.cfg.disp_hud, fps), egui::FontId::monospace(12.0), Color32::from_white_alpha((a as f32 * 0.8) as u8));
                 let _ = (lx, rx);
             }
             if !panel && resp.clicked() { toggle = true; }
@@ -435,6 +436,17 @@ impl App {
                         });
                         ui.end_row();
                     });
+                    cui.add_space(6.0);
+                    cui.label(egui::RichText::new(t!("收合時顯示")).size(12.0).color(Color32::from_gray(160)));
+                    cui.horizontal_wrapped(|ui| {
+                        for (bit, name) in HUD_ITEMS {
+                            let mut on = self.cfg.disp_hud & bit != 0;
+                            if ui.checkbox(&mut on, crate::i18n::tr(name)).changed() {
+                                if on { self.cfg.disp_hud |= bit } else { self.cfg.disp_hud &= !bit }
+                                hud_changed = true;
+                            }
+                        }
+                    });
                     cui.add_space(2.0);
                     cui.label(egui::RichText::new(t!("改了立刻套用，畫面會重新連一下")).size(11.0).color(Color32::from_gray(130)));
                 }
@@ -470,7 +482,7 @@ impl App {
         if changed {
             self.commit();
             server::recast();
-        }
+        } else if hud_changed { self.commit(); }
         if home {
             let (w, h) = plat::screen_size();
             server::leave_to_local(w / 2, h / 2);
@@ -865,6 +877,14 @@ impl App {
                 for v in [0u8, 1, 2] { ui.selectable_value(&mut self.cfg.disp_audio, v, audio_label(v)); }
             });
             ui.end_row();
+            ui.label(t!("靈動島顯示"));
+            ui.horizontal_wrapped(|ui| {
+                for (bit, name) in HUD_ITEMS {
+                    let mut on = self.cfg.disp_hud & bit != 0;
+                    if ui.checkbox(&mut on, crate::i18n::tr(name)).changed() { if on { self.cfg.disp_hud |= bit } else { self.cfg.disp_hud &= !bit } }
+                }
+            });
+            ui.end_row();
         });
         hint(ui, t!("改了會立刻套用，串流會重新連一下。走網際網路建議「自動」或「流暢優先」。"));
         if let Some(s) = self.shared.lock().display_stat.clone() {
@@ -1106,6 +1126,32 @@ fn single_instance() {
 }
 
 /// 碼率選項（Mbps）；0＝依用途自動
+/// 靈動島收合時可以顯示的數字（位元, 名稱）
+const HUD_ITEMS: [(u32, &str); 7] = [(1, "張數"), (2, "碼率"), (4, "延遲"), (8, "網路來回"), (16, "解析度"), (32, "解碼時間"), (64, "掉包")];
+
+/// 依勾選組出收合時右邊那一行
+fn hud_text(mask: u32, fps: f32) -> String {
+    let rx = display::rx();
+    let remote = rx.as_ref().map(|r| r.remote.lock().unwrap().clone()).unwrap_or_default();
+    let get = |k: &str| display::stat_get(&remote, k);
+    let dec = rx.as_ref().map(|r| r.stat.lock().unwrap().1).unwrap_or(0.0);
+    let (fixed, broken) = rx.as_ref().map(|r| *r.fixed.lock().unwrap()).unwrap_or((0, 0));
+    let mut v: Vec<String> = Vec::new();
+    for (bit, _) in HUD_ITEMS {
+        if mask & bit == 0 { continue; }
+        v.push(match bit {
+            1 => format!("{fps:.0} fps"),
+            2 => { let m = get("mbps"); if m.is_empty() { "-- Mbps".into() } else { format!("{m} Mbps") } }
+            4 => { let l = get("latency"); if l.is_empty() || l.starts_with('-') { "-- ms".into() } else { format!("{l} ms") } }
+            8 => { let r = get("rtt"); if r.is_empty() { "RTT --".into() } else { format!("RTT {r} ms") } }
+            16 => { let r = get("res"); if r.is_empty() { "--".into() } else { r.replace('x', "×") } }
+            32 => format!("{} {dec:.1} ms", t!("解碼")),
+            _ => format!("{} {broken} / {} {fixed}", t!("掉"), t!("補")),
+        });
+    }
+    v.join(" · ")
+}
+
 /// 取得畫面時的聲音選項
 fn audio_label(v: u8) -> String {
     match v { 1 => t!("兩邊都響").to_string(), 2 => t!("不傳聲音").to_string(), _ => t!("只在這台播（對方靜音）").to_string() }

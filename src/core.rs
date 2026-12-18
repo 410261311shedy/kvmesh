@@ -110,6 +110,9 @@ pub struct Config {
     /// 取得畫面時的聲音：0＝只在這台播、對方喇叭靜音；1＝兩邊都響；2＝不傳聲音
     #[serde(default)]
     pub disp_audio: u8,
+    /// 靈動島收合時顯示哪些數字（位元：1 張數、2 碼率、4 延遲、8 網路來回、16 解析度、32 解碼時間、64 掉包）
+    #[serde(default = "default_hud")]
+    pub disp_hud: u32,
     /// 介面語言：空字串＝跟隨系統；zh、en、ja、ko、es
     pub lang: String,
     /// 自訂快捷鍵
@@ -199,6 +202,7 @@ impl Default for Config {
             disp_fps: 0,
             disp_mbps: 0,
             disp_audio: 0,
+            disp_hud: 1,
             lang: String::new(),
             hotkeys: Hotkeys::default(),
         }
@@ -568,3 +572,5 @@ fn refresh_tailscale(shared: &Shared) {
 }
 
 pub fn spawn<F: FnOnce() + Send + 'static>(f: F) { std::thread::spawn(f); }
+
+fn default_hud() -> u32 { 1 }

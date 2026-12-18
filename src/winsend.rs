@@ -394,6 +394,10 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 drop(s);
                 nstat += 1;
                 if nstat % 3 == 1 { sh.log(format!("投屏統計 {name}：{line}")); }
+                // 把統計也傳給看畫面的那台（靈動島顯示碼率、延遲用）
+                let mut sp = header(9, 0, 0, 0, 0, now_us()).to_vec();
+                sp.extend_from_slice(line.as_bytes());
+                let _ = sock.send(&sp);
                 sh.lock().display_stat = Some(line);
                 sh.repaint();
             }

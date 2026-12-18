@@ -37,6 +37,15 @@ pub struct Rx {
     pub stat: Mutex<(u32, f32)>,
     /// 用顯示卡路徑自己開視窗顯示（介面那邊就不用畫）
     pub native: std::sync::atomic::AtomicBool,
+    /// 送出端每秒傳來的統計（fps=… mbps=… latency=… rtt=… loss=… res=…）
+    pub remote: Mutex<String>,
+    /// 收端每秒：FEC 補回的張數、缺封包壞掉的張數
+    pub fixed: Mutex<(u32, u32)>,
+}
+
+/// 從統計字串取一個值
+pub fn stat_get(s: &str, k: &str) -> String {
+    s.split_whitespace().find_map(|p| p.strip_prefix(&format!("{k}="))).unwrap_or("").to_string()
 }
 
 static RX: std::sync::OnceLock<Arc<Rx>> = std::sync::OnceLock::new();
@@ -127,6 +136,7 @@ pub fn start_receiver(shared: Shared) {
     let rx = Arc::new(Rx {
         frame: Mutex::new(std::collections::VecDeque::new()), last: Mutex::new(None), alive: Mutex::new(None),
         sock: sock.try_clone().unwrap(), from: Mutex::new(None), stat: Mutex::new((0, 0.0)), native: std::sync::atomic::AtomicBool::new(false),
+        remote: Mutex::new(String::new()), fixed: Mutex::new((0, 0)),
     });
     let _ = RX.set(rx.clone());
     spawn(move || {
@@ -163,6 +173,7 @@ pub fn start_receiver(shared: Shared) {
             let c = u16::from_le_bytes(buf[10..12].try_into().unwrap());
             let t = u64::from_le_bytes(buf[12..20].try_into().unwrap());
             if ty == 4 { let _ = sock.send_to(&header(5, 0, t), from); continue; }
+            if ty == 9 { *rx.remote.lock().unwrap() = String::from_utf8_lossy(&buf[20..n]).into_owned(); continue; }
             // 聲音（idx＝取樣率/100）
             if ty == 8 {
                 #[cfg(target_os = "macos")]
@@ -234,6 +245,7 @@ pub fn start_receiver(shared: Shared) {
                 shared.log(format!("延伸螢幕接收：收齊 {:.0}/s（其中 FEC 補回 {:.0}/s）、缺封包 {:.0}/s、等關鍵畫格丟掉 {:.0}/s、解碼 {:.0}/s（來不及畫被蓋掉 {:.0}/s、擠在一起到 {:.0}/s）", n_full as f32 / s, n_fixed as f32 / s, n_broken as f32 / s, n_wait as f32 / s, n_dec as f32 / s, n_over as f32 / s, n_bunch as f32 / s));
                 #[cfg(target_os = "macos")]
                 { let (ms, lost) = crate::macaudio::stat(); if ms > 0.0 || lost > 0 { shared.log(format!("聲音：緩衝 {ms:.0} ms，累計掉包 {lost}")); } }
+                *rx.fixed.lock().unwrap() = (n_fixed, n_broken);
                 n_over = 0; n_bunch = 0;
                 n_fixed = 0; n_full = 0; n_wait = 0; n_dec = 0; n_broken = 0; win5 = Instant::now();
             }
