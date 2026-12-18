@@ -21,6 +21,10 @@ pub struct Frame {
     pub h: usize,
     /// 已轉成 RGBA 的像素，直接交給 egui，不再複製
     pub px: Vec<eframe::egui::Color32>,
+    /// px 裡裝的是 NV12（Mac 硬體解碼）：前 w×h 位元組是亮度，後面是色度，要用顯示卡轉色
+    pub nv12: bool,
+    /// 解碼完成的時間：算它在佇列裡等了多久才畫出來
+    pub at: Instant,
     pub id: u32,
     pub ts: u64,
 }
@@ -57,6 +61,8 @@ pub fn rx() -> Option<Arc<Rx>> { RX.get().cloned() }
 pub fn last_frame_age() -> Option<Duration> {
     RX.get().and_then(|r| *r.last.lock().unwrap()).map(|t| t.elapsed())
 }
+/// 解碼完到畫出來平均等多久（微秒，平滑過）：靈動島顯示用
+pub static SHOW_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 前向錯誤更正（Reed-Solomon，見 fec.rs）：一張畫格的封包每 fec::GROUP 個一組，每組配幾個同位封包（type 7，idx = 組號<<8 | 第幾個）。
 /// 某組缺的資料封包數 ≤ 收到的同位封包數：補回來
@@ -233,7 +239,8 @@ pub fn start_receiver(shared: Shared) {
                     n_dec += 1;
                     // 交給畫面：舊的那張若還沒畫，就直接換掉（只顯示最新的，不排隊）
                     let mut f = rx.frame.lock().unwrap();
-                    f.push_back(Frame { w, h, px: std::mem::take(&mut px), id: frame, ts });
+                    let nv12 = dec.is_nv12();
+                    f.push_back(Frame { w, h, px: std::mem::take(&mut px), nv12, at: Instant::now(), id: frame, ts });
                     // 排太多就丟最舊的：寧可跳一張，也不要整體越來越慢
                     let old = if f.len() > 2 { f.pop_front() } else { None };
                     drop(f);
@@ -241,7 +248,7 @@ pub fn start_receiver(shared: Shared) {
                     if old.is_some() { n_over += 1; }
                     if last_dec.elapsed() < Duration::from_millis(8) { n_bunch += 1; }
                     last_dec = Instant::now();
-                    if let Some(o) = old { if o.px.len() == w * h { px = o.px; } }
+                    if let Some(o) = old { px = o.px; }
                     *rx.last.lock().unwrap() = Some(Instant::now());
                     shared.repaint();
                 }
@@ -293,6 +300,12 @@ impl Dec {
             Ok(d) => Some(Dec::Oh(d)),
             Err(e) => { shared.log(t!("無法建立 H.264 解碼器：{}", e)); None }
         }
+    }
+
+    fn is_nv12(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if let Dec::Vt(d, _) = self { return d.is_nv12(); }
+        false
     }
 
     fn decode(&mut self, data: &[u8], px: &mut Vec<eframe::egui::Color32>) -> Result<Option<(usize, usize)>, ()> {
@@ -429,7 +442,7 @@ pub fn bench_dec(data: &[u8]) {
     let mut px = Vec::new();
     let mut last: Vec<Vec<eframe::egui::Color32>> = Vec::new();
     for hw in [true, false] {
-        let mut d = if hw { Dec::Vt(crate::macvt::VtDecoder::new(), 0) } else { Dec::Oh(openh264::decoder::Decoder::new().unwrap()) };
+        let mut d = if hw { Dec::Vt(crate::macvt::VtDecoder::new_rgb(), 0) } else { Dec::Oh(openh264::decoder::Decoder::new().unwrap()) };
         let (mut n, mut sum, mut worst, mut fail) = (0u32, 0f64, 0f64, 0u32);
         for f in &frames {
             let t = std::time::Instant::now();
@@ -440,7 +453,34 @@ pub fn bench_dec(data: &[u8]) {
             }
         }
         last.push(px.clone());
+        if hw { println!("  其中複製像素平均 {:.2} ms", crate::macvt::COPY_US.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / n.max(1) as f64); }
         println!("{}: {} 張，平均 {:.2} ms，最慢 {:.2} ms，失敗 {}", if hw { "硬體 VideoToolbox" } else { "軟體 openh264" }, n, sum / n.max(1) as f64, worst, fail);
+    }
+    // NV12 輸出：用跟著色器同一套公式在 CPU 轉，跟軟體解碼比
+    {
+        let mut d = Dec::Vt(crate::macvt::VtDecoder::new(), 0);
+        let (mut n, mut sum, mut dims) = (0u32, 0f64, (0, 0));
+        crate::macvt::COPY_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+        for f in &frames {
+            let t = std::time::Instant::now();
+            if let Ok(Some(wh)) = d.decode(f, &mut px) { n += 1; sum += t.elapsed().as_secs_f64() * 1000.0; dims = wh; }
+        }
+        println!("硬體 NV12（顯示卡轉色）: {} 張，平均 {:.2} ms，其中複製 {:.2} ms", n, sum / n.max(1) as f64, crate::macvt::COPY_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0 / n.max(1) as f64);
+        let (w, h) = dims;
+        let b = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
+        if w > 0 && last.len() == 2 && last[1].len() == w * h {
+            let cw = (w + 1) / 2 * 2;
+            let mut diff = 0f64;
+            for y in 0..h { for x in 0..w {
+                let yy = (b[y * w + x] as f64 - 16.0) * 1.164383;
+                let o = w * h + (y / 2) * cw + (x / 2) * 2;
+                let (u, v) = (b[o] as f64 - 128.0, b[o + 1] as f64 - 128.0);
+                let rgb = [yy + 1.596027 * v, yy - 0.391762 * u - 0.812968 * v, yy + 2.017232 * u].map(|c| c.clamp(0.0, 255.0));
+                let s = last[1][y * w + x];
+                diff += (rgb[0] - s.r() as f64).abs() + (rgb[1] - s.g() as f64).abs() + (rgb[2] - s.b() as f64).abs();
+            } }
+            println!("NV12 轉色與軟體畫面平均差：{:.2}（每通道）", diff / (w * h * 3) as f64);
+        }
     }
     // 兩種解碼結果的最後一張：每個色彩通道的平均差（0～255）
     if last.len() == 2 && last[0].len() == last[1].len() && !last[0].is_empty() {

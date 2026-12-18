@@ -43,7 +43,7 @@ fn header(ty: u8, flags: u8, frame: u32, idx: u16, cnt: u16, ts: u64) -> [u8; 20
 }
 
 #[derive(Default)]
-struct Stat { frames: u32, bytes: usize, gap: f64, last: Option<Instant>, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32, cap: f64, conv: f64, enc: f64, send: f64, miss: u32, loops: u32 }
+struct Stat { frames: u32, bytes: usize, age: f64, age_n: u32, gap: f64, last: Option<Instant>, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32, cap: f64, conv: f64, enc: f64, send: f64, miss: u32, loops: u32 }
 
 pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option<Sender> {
     // 上限 120：實際送出的張數不會超過這台螢幕的更新率
@@ -235,6 +235,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     Ok((c, e)) => {
                         let n = match &e { Enc::Hw(m) => m.name.clone(), Enc::Amf(a) => a.name.clone(), Enc::Nv(a) => a.name.clone(), Enc::Sw(_) => String::new() };
                         sh.log(format!("投屏：全程 GPU（{n}：擷取、縮放、轉色、編碼都在同一顆顯示卡上）"));
+                        let gp = GPU_PRIO.load(Ordering::Relaxed);
+                        sh.log(format!("投屏：顯示卡優先權 {}，執行緒優先權 {}", match gp / 10 { 5 => "即時", 4 => "高", _ => "沒設成功（一般）" }, if gp % 10 == 1 { "最高" } else { "沒設成功" }));
                         gpu = Some(c);
                         Ok(e)
                     }
@@ -280,6 +282,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             if !key && now + Duration::from_millis(3) < next_due { continue; }
             next_due = (next_due + interval).max(now - interval);
             let t_conv = Instant::now();
+            // 畫面從畫到螢幕上，到開始轉色編碼，已經過了多久（真正的擷取延遲，不含等下一張的時間）
+            let age_ms = if d.present > 0 { qpc_ms(d.present) } else { -1.0 };
             let mut tex: Option<ID3D11Texture2D> = None;
             if let Some(g) = gpu.as_mut() {
                 let r = if pending || g.last().is_none() { pending = false; g.convert() } else { Ok(g.last().unwrap()) };
@@ -364,6 +368,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 s.last = Some(now);
                 // 擷取時間只算有新畫面的那次（沒變化時是在等畫面，不算成本）
                 if fresh { s.cap += cap_ms; }
+                if (0.0..200.0).contains(&age_ms) { s.age += age_ms; s.age_n += 1; }
                 s.conv += conv_ms; s.enc += enc_ms;
             }
             // 每秒：Ping、統計
@@ -400,8 +405,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 }
                 let n = s.frames.max(1) as f64;
                 use std::sync::atomic::Ordering::Relaxed as R;
-                let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={} win={:.1} pin={:.1} wrap={:.1} wout={:.1} fly={}",
-                    s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops,
+                let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} age={:.1} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={} win={:.1} pin={:.1} wrap={:.1} wout={:.1} fly={}",
+                    s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, if s.age_n > 0 { s.age / s.age_n as f64 } else { -1.0 }, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops,
                     crate::mfenc::T_WAIT_IN.load(R) as f64 / 1000.0, crate::mfenc::T_PIN.load(R) as f64 / 1000.0, crate::mfenc::T_WRAP.load(R) as f64 / 1000.0, crate::mfenc::T_WAIT_OUT.load(R) as f64 / 1000.0, crate::mfenc::IN_FLIGHT.load(R));
                 if s.gap > 40.0 { sh.log(format!("投屏送出最長間隔 {:.0} ms", s.gap)); }
                 *s = Stat { rtt: s.rtt, last: s.last, ..Default::default() };
@@ -530,6 +535,8 @@ struct Dup {
     ox: i32,
     oy: i32,
     name: String,
+    /// 最新一張畫面被畫到螢幕的時間（QPC），0＝還沒有
+    present: i64,
     /// 擷取的是第二個（延伸）螢幕
     extended: bool,
 }
@@ -562,6 +569,7 @@ impl Dup {
         let ctx = ctx.unwrap();
         // 硬體編碼器會在別的執行緒用這個裝置
         if let Ok(mt) = dev.cast::<ID3D11Multithread>() { let _ = mt.SetMultithreadProtected(true); }
+        gpu_priority(&dev);
         let ad = adapter.GetDesc1()?;
         let gpu_name = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').to_string();
         let vendor = ad.VendorId;
@@ -575,7 +583,7 @@ impl Dup {
         let r = od.DesktopCoordinates;
         let name = String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_string();
         Ok(Dup { _dev: dev, luid, gpu_name, vendor, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0,
-                 ox: r.left, oy: r.top, name, extended: !(r.left == 0 && r.top == 0) })
+                 ox: r.left, oy: r.top, name, present: 0, extended: !(r.left == 0 && r.top == 0) })
     }
 
     /// GPU 路線：取一張新畫面，直接在顯示卡上複製到 dst；沒有新畫面回傳 false
@@ -588,6 +596,7 @@ impl Dup {
         }
         let r = (|| {
             if info.LastPresentTime == 0 { return Ok(false); }
+            self.present = info.LastPresentTime;
             let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
             self.ctx.CopyResource(dst, &tex);
             Ok(true)
@@ -606,6 +615,7 @@ impl Dup {
         }
         let r = (|| {
             if info.LastPresentTime == 0 && info.LastMouseUpdateTime == 0 { return Ok(false); }
+            if info.LastPresentTime != 0 { self.present = info.LastPresentTime; }
             let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
             if self.stage.is_none() {
                 let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -696,3 +706,28 @@ impl Drop for Fit {
         }
     }
 }
+
+/// 現在距離某個 QPC 時間點幾毫秒
+fn qpc_ms(t: i64) -> f64 {
+    use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut now, mut f) = (0i64, 0i64);
+    unsafe { let _ = QueryPerformanceCounter(&mut now); let _ = QueryPerformanceFrequency(&mut f); }
+    if f == 0 { return -1.0; }
+    (now - t) as f64 * 1000.0 / f as f64
+}
+
+/// 擷取、轉色、編碼用的顯示卡工作排在遊戲前面（跟 Sunshine 一樣）：
+/// 遊戲把顯示卡吃滿時，我們的工作不用排隊等遊戲的畫面畫完
+fn gpu_priority(dev: &ID3D11Device) {
+    #[link(name = "gdi32")]
+    extern "system" { fn D3DKMTSetProcessSchedulingPriorityClass(p: windows::Win32::Foundation::HANDLE, c: i32) -> i32; }
+    unsafe {
+        let me = windows::Win32::Foundation::HANDLE(-1isize as *mut std::ffi::c_void); // 目前這個程式
+        // 5＝即時（要系統管理員）、4＝高
+        let class = [5, 4].into_iter().find(|&c| D3DKMTSetProcessSchedulingPriorityClass(me, c) >= 0);
+        let thr = dev.cast::<IDXGIDevice>().map(|d| d.SetGPUThreadPriority(7).is_ok()).unwrap_or(false);
+        GPU_PRIO.store(class.unwrap_or(0) * 10 + thr as i32, Ordering::Relaxed);
+    }
+}
+/// 顯示卡優先權設定結果（十位數：排程等級 5 即時／4 高／0 失敗；個位數：執行緒優先權是否成功）
+pub static GPU_PRIO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);

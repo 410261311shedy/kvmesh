@@ -29,6 +29,7 @@ mod macaudio;
 #[cfg(target_os = "macos")]
 mod macvt;
 mod fast;
+mod yuvgl;
 mod files;
 mod plat;
 #[cfg(target_os = "macos")]
@@ -58,6 +59,9 @@ struct App {
     _tray: Option<tray_icon::TrayIcon>,
     tray_hint: bool,
     disp_tex: Option<egui::TextureHandle>,
+    /// NV12 畫格（Mac 硬體解碼）用顯示卡轉色畫；yuv_dims 有值代表現在畫的是這條
+    disp_yuv: yuvgl::YuvView,
+    yuv_dims: Option<[usize; 2]>,
     disp_full: bool,
     disp_last: Option<std::time::Instant>,
     disp_gap: f32,
@@ -129,7 +133,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         shared.lock().repaint = Some(Box::new(move || ctx.request_repaint()));
         let cfg = shared.lock().cfg.clone();
-        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, ui_prev: None, ui_sum: 0.0, ui_n: 0, up_sum: 0.0, disp_fps: 0.0, island_h: 300.0, ui_max: 0.0, isl_x: 0.0, isl_v: 0.0, disp_restore: None, disp_fix: 0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
+        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_yuv: Default::default(), yuv_dims: None, disp_full: false, disp_last: None, disp_gap: 0.0, ui_prev: None, ui_sum: 0.0, ui_n: 0, up_sum: 0.0, disp_fps: 0.0, island_h: 300.0, ui_max: 0.0, isl_x: 0.0, isl_v: 0.0, disp_restore: None, disp_fix: 0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
         if app.cfg.start_hidden && app._tray.is_some() { cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         if app.cfg.autostart { app.start(); }
         app
@@ -226,7 +230,7 @@ impl App {
             // 串流畫面要在最前面：被別的視窗蓋住時 macOS 會停止更新它，畫面就卡住
             if on { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!on));
-            if !on { self.disp_tex = None; }
+            if !on { self.disp_tex = None; self.yuv_dims = None; }
         }
         if !on { return false; }
         // 選單列剛隱藏時 macOS 還會把視窗限制在選單列下面：前幾個畫面持續把視窗推到最上面
@@ -254,7 +258,24 @@ impl App {
         let tnow = std::time::Instant::now();
         if let Some(p) = self.ui_prev { let d = tnow.duration_since(p).as_secs_f32() * 1000.0; self.ui_max = self.ui_max.max(d); if d < 200.0 { self.ui_sum += d; self.ui_n += 1; } }
         self.ui_prev = Some(tnow);
+        if let Some(f) = fresh.as_ref() {
+            // 解碼完到現在畫：等了多久（加上螢幕下一次更新大約再半格）
+            let us = f.at.elapsed().as_micros() as f32;
+            let old = display::SHOW_US.load(std::sync::atomic::Ordering::Relaxed) as f32;
+            display::SHOW_US.store(if old == 0.0 { us } else { old * 0.9 + us * 0.1 } as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        let fresh = match fresh {
+            Some(f) if f.nv12 => {
+                self.yuv_dims = Some([f.w, f.h]);
+                shown = Some((f.id, f.ts));
+                self.disp_yuv.set(f.w, f.h, f.px);
+                self.up_sum += self.disp_yuv.up_ms();
+                None
+            }
+            x => x,
+        };
         if let Some(f) = fresh {
+            self.yuv_dims = None;
             let tu = std::time::Instant::now();
             let img = egui::ColorImage::new([f.w, f.h], f.px);
             match self.disp_tex.as_mut() {
@@ -266,16 +287,20 @@ impl App {
         }
         let r = ui.max_rect().expand(20.0);
         ui.painter().rect_filled(r, 0.0, Color32::BLACK);
-        if let Some(t) = &self.disp_tex {
+        let dims = self.yuv_dims.or_else(|| self.disp_tex.as_ref().map(|t| t.resolution()));
+        if let Some([tw, th]) = dims {
             // 等比例置中（Windows 16:9 投到 Mac 16:10 時不拉伸）；有瀏海時從黑帶下面開始，狀態顯示在瀏海兩邊
             let mut full = ctx.content_rect();
             full.min.y += plat::notch().0;
-            let [tw, th] = t.resolution();
             let s = (full.width() / tw as f32).min(full.height() / th as f32);
             let dst = egui::Rect::from_center_size(full.center(), Vec2::new(tw as f32 * s, th as f32 * s));
             self.disp_rect = dst;
             *display::VIEW_RECT.lock().unwrap() = [dst.left(), dst.top(), dst.width(), dst.height()];
-            ui.painter().image(t.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            match (&self.disp_tex, self.yuv_dims) {
+                (_, Some(_)) => self.disp_yuv.paint(ui.painter(), dst),
+                (Some(t), None) => { ui.painter().image(t.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE); }
+                _ => {}
+            }
         }
         // 量畫面間隔（卡頓）
         let now = std::time::Instant::now();
@@ -343,7 +368,18 @@ impl App {
         let has_notch = nh > 0.0;
         let scr = ctx.content_rect();
         let cx = if has_notch { (nl + nr) / 2.0 } else { scr.center().x };
-        let side = 150.0f32;
+        // 右邊狀態文字多長，收合的黑帶就多寬（最寬到螢幕邊）；還是放不下就排成兩行、字小一點
+        let hud = hud_text(self.cfg.disp_hud, self.disp_fps);
+        let max_side = ((scr.width() - (nr - nl)) / 2.0 - 8.0).max(150.0);
+        let one_w = ctx.fonts_mut(|f| f.layout_no_wrap(hud.clone(), egui::FontId::monospace(12.0), Color32::WHITE).size().x);
+        let (hud, hud_font, hud_w) = if one_w + 24.0 <= max_side || !has_notch { (hud, 12.0, one_w) } else {
+            let parts: Vec<&str> = hud.split(" · ").collect();
+            let mid = (parts.len() + 1) / 2;
+            let two = format!("{}\n{}", parts[..mid].join(" · "), parts[mid..].join(" · "));
+            let w2 = ctx.fonts_mut(|f| f.layout_no_wrap(two.clone(), egui::FontId::monospace(10.5), Color32::WHITE).size().x);
+            (two, 10.5, w2)
+        };
+        let side = (hud_w + 24.0).clamp(150.0, max_side);
         // 收合時佔用的區域：瀏海加左右兩邊的狀態文字（Windows：上緣一條細區域，碰到才出現）
         let (cw, ch) = if has_notch { (nr - nl + side * 2.0, nh) } else { (260.0f32, 30.0f32) };
         let shown = has_notch || display::MENU.load(SeqCst) || s > 0.01;
@@ -385,7 +421,7 @@ impl App {
                 p.circle_filled(egui::pos2(nx - 10.0, cy), 4.0, dot.gamma_multiply(pill_a));
                 let fx = if has_notch { rx } else { r.right() - 16.0 };
                 let al = if has_notch { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER };
-                p.text(egui::pos2(fx, cy), al, hud_text(self.cfg.disp_hud, fps), egui::FontId::monospace(12.0), Color32::from_white_alpha((a as f32 * 0.8) as u8));
+                p.text(egui::pos2(fx, cy), al, hud.clone(), egui::FontId::monospace(hud_font), Color32::from_white_alpha((a as f32 * 0.8) as u8));
                 let _ = (lx, rx);
             }
             if !panel && resp.clicked() { toggle = true; }
@@ -465,6 +501,9 @@ impl App {
                     cui.add_space(6.0);
                     cui.label(egui::RichText::new(t!("收合時顯示")).size(12.0).color(Color32::from_gray(160)));
                     cui.horizontal_wrapped(|ui| {
+                        if ui.small_button(t!("各環節毫秒")).clicked() { self.cfg.disp_hud ^= HUD_STAGES; if self.cfg.disp_hud & HUD_STAGES != 0 { self.cfg.disp_hud |= HUD_STAGES; } hud_changed = true; }
+                        let all = HUD_ITEMS.iter().fold(0, |m, (b, _)| m | b);
+                        if ui.small_button(if self.cfg.disp_hud & all == all { t!("全不選") } else { t!("全選") }).clicked() { self.cfg.disp_hud = if self.cfg.disp_hud & all == all { 1 } else { all }; hud_changed = true; }
                         for (bit, name) in HUD_ITEMS {
                             let mut on = self.cfg.disp_hud & bit != 0;
                             if ui.checkbox(&mut on, crate::i18n::tr(name)).changed() {
@@ -905,6 +944,9 @@ impl App {
             ui.end_row();
             ui.label(t!("靈動島顯示"));
             ui.horizontal_wrapped(|ui| {
+                let all = HUD_ITEMS.iter().fold(0, |m, (b, _)| m | b);
+                if ui.small_button(if self.cfg.disp_hud & all == all { t!("全不選") } else { t!("全選") }).clicked() { self.cfg.disp_hud = if self.cfg.disp_hud & all == all { 1 } else { all }; }
+                if ui.small_button(t!("各環節毫秒")).clicked() { self.cfg.disp_hud |= HUD_STAGES; }
                 for (bit, name) in HUD_ITEMS {
                     let mut on = self.cfg.disp_hud & bit != 0;
                     if ui.checkbox(&mut on, crate::i18n::tr(name)).changed() { if on { self.cfg.disp_hud |= bit } else { self.cfg.disp_hud &= !bit } }
@@ -1163,7 +1205,10 @@ fn single_instance() {
 
 /// 碼率選項（Mbps）；0＝依用途自動
 /// 靈動島收合時可以顯示的數字（位元, 名稱）
-const HUD_ITEMS: [(u32, &str); 7] = [(1, "張數"), (2, "碼率"), (4, "延遲"), (8, "網路來回"), (16, "解析度"), (32, "解碼時間"), (64, "掉包")];
+const HUD_ITEMS: [(u32, &str); 12] = [(1, "張數"), (2, "碼率"), (4, "延遲"), (8, "網路來回"), (16, "解析度"), (64, "掉包"),
+    (128, "擷取"), (256, "編碼"), (512, "送出"), (1024, "網路單程"), (32, "解碼時間"), (2048, "等待顯示")];
+/// 各環節毫秒（依畫面經過的順序）
+const HUD_STAGES: u32 = 128 | 256 | 512 | 1024 | 32 | 2048;
 
 /// 依勾選組出收合時右邊那一行
 fn hud_text(mask: u32, fps: f32) -> String {
@@ -1181,7 +1226,12 @@ fn hud_text(mask: u32, fps: f32) -> String {
             4 => { let l = get("latency"); if l.is_empty() || l.starts_with('-') { "-- ms".into() } else { format!("{l} ms") } }
             8 => { let r = get("rtt"); if r.is_empty() { "RTT --".into() } else { format!("RTT {r} ms") } }
             16 => { let r = get("res"); if r.is_empty() { "--".into() } else { r.replace('x', "×") } }
-            32 => format!("{} {dec:.1} ms", t!("解碼")),
+            32 => format!("{} {dec:.1}ms", t!("解碼")),
+            128 => { let a = get("age"); format!("{} {}ms", t!("擷取"), if a.is_empty() || a.starts_with('-') { "--".into() } else { a }) }
+            256 => { let e = get("enc").parse::<f32>().ok().zip(get("conv").parse::<f32>().ok()).map(|(e, c)| format!("{:.1}", e + c)); format!("{} {}ms", t!("編碼"), e.unwrap_or("--".into())) }
+            512 => { let s = get("send"); format!("{} {}ms", t!("送出"), if s.is_empty() { "--".into() } else { s }) }
+            1024 => { let r = get("rtt").parse::<f32>().ok().map(|r| format!("{:.1}", r / 2.0)); format!("{} {}ms", t!("網路"), r.unwrap_or("--".into())) }
+            2048 => format!("{} {:.1}ms", t!("等待顯示"), display::SHOW_US.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0),
             _ => format!("{} {broken} / {} {fixed}", t!("掉"), t!("補")),
         });
     }

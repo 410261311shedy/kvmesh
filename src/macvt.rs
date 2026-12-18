@@ -39,6 +39,8 @@ extern "C" {
     fn CVPixelBufferGetBytesPerRow(b: Ref) -> usize;
     fn CVPixelBufferGetWidth(b: Ref) -> usize;
     fn CVPixelBufferGetHeight(b: Ref) -> usize;
+    fn CVPixelBufferGetBaseAddressOfPlane(b: Ref, i: usize) -> *const u8;
+    fn CVPixelBufferGetBytesPerRowOfPlane(b: Ref, i: usize) -> usize;
 }
 #[link(name = "CoreMedia", kind = "framework")]
 extern "C" {
@@ -55,6 +57,7 @@ extern "C" {
     fn VTDecompressionSessionCreate(a: Ref, fmt: Ref, spec: Ref, attrs: Ref, cb: *const CbRecord, out: *mut Ref) -> OSStatus;
     fn VTDecompressionSessionDecodeFrame(s: Ref, sb: Ref, flags: u32, refcon: Ref, info: *mut u32) -> OSStatus;
     fn VTDecompressionSessionWaitForAsynchronousFrames(s: Ref) -> OSStatus;
+
     fn VTDecompressionSessionInvalidate(s: Ref);
 }
 
@@ -62,14 +65,37 @@ const FMT_BGRA: u32 = 0x4247_5241; // 'BGRA'
 const FMT_RGBA: u32 = 0x5247_4241; // 'RGBA'：直接就是畫面要的順序，不用換色序
 
 /// 解碼回呼寫到這裡
-struct Out { px: *mut Vec<eframe::egui::Color32>, w: usize, h: usize, ok: bool, rgba: bool }
+struct Out { px: *mut Vec<eframe::egui::Color32>, w: usize, h: usize, ok: bool, rgba: bool, nv12: bool }
+
+/// 解碼後複製像素累計花的微秒（量測用）
+pub static COPY_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "C" fn on_frame(refcon: Ref, _src: Ref, status: OSStatus, _flags: u32, img: Ref, _pts: CMTime, _dur: CMTime) {
     unsafe {
         let out = &mut *(refcon as *mut Out);
         if status != 0 || img.is_null() { return; }
+        let t0 = std::time::Instant::now();
         CVPixelBufferLockBaseAddress(img, 1);
         let (w, h, stride) = (CVPixelBufferGetWidth(img), CVPixelBufferGetHeight(img), CVPixelBufferGetBytesPerRow(img));
+        // YUV（NV12）輸出：亮度一整面 + 色度半解析度交錯一面，原樣複製，轉色交給顯示卡
+        if out.nv12 {
+            let (y0, y1) = (CVPixelBufferGetBaseAddressOfPlane(img, 0), CVPixelBufferGetBaseAddressOfPlane(img, 1));
+            if !y0.is_null() && !y1.is_null() {
+                let (s0, s1) = (CVPixelBufferGetBytesPerRowOfPlane(img, 0), CVPixelBufferGetBytesPerRowOfPlane(img, 1));
+                let (cw, ch) = ((w + 1) / 2 * 2, (h + 1) / 2);
+                let total = w * h + cw * ch;
+                let px = &mut *out.px;
+                px.resize((total + 3) / 4, eframe::egui::Color32::BLACK);
+                let dst = px.as_mut_ptr() as *mut u8;
+                for y in 0..h { std::ptr::copy_nonoverlapping(y0.add(y * s0), dst.add(y * w), w); }
+                let uv = dst.add(w * h);
+                for y in 0..ch { std::ptr::copy_nonoverlapping(y1.add(y * s1), uv.add(y * cw), cw); }
+                out.w = w; out.h = h; out.ok = true;
+            }
+            CVPixelBufferUnlockBaseAddress(img, 1);
+            COPY_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let base = CVPixelBufferGetBaseAddress(img);
         if !base.is_null() {
             let px = &mut *out.px;
@@ -91,6 +117,7 @@ extern "C" fn on_frame(refcon: Ref, _src: Ref, status: OSStatus, _flags: u32, im
             out.w = w; out.h = h; out.ok = true;
         }
         CVPixelBufferUnlockBaseAddress(img, 1);
+        COPY_US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -128,9 +155,15 @@ fn nals(data: &[u8]) -> Vec<&[u8]> {
 }
 
 impl VtDecoder {
-    pub fn new() -> VtDecoder {
-        VtDecoder { no_rgba: false, session: std::ptr::null_mut(), fmt: std::ptr::null_mut(), sps: vec![], pps: vec![], out: Box::new(Out { px: std::ptr::null_mut(), w: 0, h: 0, ok: false, rgba: true }), avcc: Vec::new() }
+    /// 輸出 YUV（NV12），由顯示卡轉色（串流用，最快）
+    pub fn new() -> VtDecoder { Self::with(std::env::var("KVMESH_VTRGB").is_err()) }
+    /// 輸出 RGBA（測試比對畫面用）
+    pub fn new_rgb() -> VtDecoder { Self::with(false) }
+    fn with(nv12: bool) -> VtDecoder {
+        VtDecoder { no_rgba: false, session: std::ptr::null_mut(), fmt: std::ptr::null_mut(), sps: vec![], pps: vec![], out: Box::new(Out { px: std::ptr::null_mut(), w: 0, h: 0, ok: false, rgba: !nv12, nv12 }), avcc: Vec::new() }
     }
+    /// 輸出的是不是 NV12（不是 RGBA）
+    pub fn is_nv12(&self) -> bool { self.out.nv12 }
 
     fn reset(&mut self) {
         unsafe {
@@ -142,6 +175,8 @@ impl VtDecoder {
     }
 
     fn open(&mut self) -> Result<(), OSStatus> {
+        // 影像範圍的 NV12（'420v'）：BT.601 矩陣已在格式描述裡指定，顯示卡照同一套公式轉
+        if self.out.nv12 { return self.open_fmt(0x3432_3076); }
         // 先要 RGBA；這台不支援就改 BGRA 自己換色序
         self.out.rgba = !self.no_rgba;
         if self.out.rgba && self.open_fmt(FMT_RGBA).is_ok() { return Ok(()); }
