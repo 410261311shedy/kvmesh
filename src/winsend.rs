@@ -94,9 +94,13 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
     }
 
     // 聲音：擷取這台正在播放的聲音，跟畫面走同一條 UDP
-    if let Ok(asock) = sock.try_clone() {
-        let sh = shared.clone();
-        crate::winaudio::start(asock, stop.clone(), move |m| sh.log(m));
+    // --audio：0＝傳過去、這台喇叭靜音（預設）；1＝兩邊都響；2＝不傳
+    let audio = arg(args, "--audio", 0.0) as u8;
+    if audio != 2 {
+        if let Ok(asock) = sock.try_clone() {
+            let sh = shared.clone();
+            crate::winaudio::start(asock, stop.clone(), audio == 0, move |m| sh.log(m));
+        }
     }
     // 送出執行緒：平滑送出要花時間，不能卡住下一張的擷取與編碼
     let (send_tx, send_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, u32, bool, u64)>(3);

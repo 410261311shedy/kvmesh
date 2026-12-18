@@ -8,17 +8,38 @@ use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
-pub fn start(sock: UdpSocket, stop: Arc<AtomicBool>, log: impl Fn(String) + Send + 'static) {
+pub fn start(sock: UdpSocket, stop: Arc<AtomicBool>, mute: bool, log: impl Fn(String) + Send + 'static) {
     std::thread::spawn(move || {
         crate::plat::boost_thread();
-        if let Err(e) = unsafe { run(&sock, &stop) } { log(format!("聲音串流無法使用：{}", e.message())); }
+        if let Err(e) = unsafe { run(&sock, &stop, mute, &log) } { log(format!("聲音串流無法使用：{}", e.message())); }
     });
 }
 
-unsafe fn run(sock: &UdpSocket, stop: &AtomicBool) -> windows::core::Result<()> {
+/// 串流期間把這台的喇叭靜音（聲音只在看的那台播），結束時還原成原本的狀態。
+/// loopback 擷取的是混音結果，不受喇叭靜音影響，所以傳過去的聲音照樣有。
+struct MuteGuard(Option<(windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, bool)>);
+impl Drop for MuteGuard {
+    fn drop(&mut self) {
+        if let Some((v, was)) = self.0.take() { unsafe { let _ = v.SetMute(was, std::ptr::null()); } }
+    }
+}
+
+unsafe fn run(sock: &UdpSocket, stop: &AtomicBool, mute: bool, log: &dyn Fn(String)) -> windows::core::Result<()> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let dev = en.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let _guard = MuteGuard(if mute {
+        match dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
+            Ok(v) => {
+                let was = v.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                let _ = v.SetMute(true, std::ptr::null());
+                log("聲音：這台的喇叭先靜音，聲音只在看畫面的那台播（結束會還原）".into());
+                Some((v, was))
+            }
+            Err(_) => None,
+        }
+    } else { None });
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
     let fmt = client.GetMixFormat()?;
     let (rate, ch, bits) = ((*fmt).nSamplesPerSec, (*fmt).nChannels as usize, (*fmt).wBitsPerSample);

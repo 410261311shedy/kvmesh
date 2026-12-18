@@ -429,6 +429,11 @@ impl App {
                             for m in MBPS { changed |= ui.selectable_value(&mut self.cfg.disp_mbps, m, ml(m)).changed(); }
                         });
                         ui.end_row();
+                        ui.label(t!("聲音"));
+                        egui::ComboBox::from_id_salt("i_audio").width(150.0).selected_text(audio_label(self.cfg.disp_audio)).show_ui(ui, |ui| {
+                            for v in [0u8, 1, 2] { changed |= ui.selectable_value(&mut self.cfg.disp_audio, v, audio_label(v)).changed(); }
+                        });
+                        ui.end_row();
                     });
                     cui.add_space(2.0);
                     cui.label(egui::RichText::new(t!("改了立刻套用，畫面會重新連一下")).size(11.0).color(Color32::from_gray(130)));
@@ -855,6 +860,11 @@ impl App {
                 for m in MBPS { ui.selectable_value(&mut self.cfg.disp_mbps, m, ml(m)); }
             });
             ui.end_row();
+            ui.label(t!("聲音"));
+            egui::ComboBox::from_id_salt("daudio").selected_text(audio_label(self.cfg.disp_audio)).show_ui(ui, |ui| {
+                for v in [0u8, 1, 2] { ui.selectable_value(&mut self.cfg.disp_audio, v, audio_label(v)); }
+            });
+            ui.end_row();
         });
         hint(ui, t!("改了會立刻套用，串流會重新連一下。走網際網路建議「自動」或「流暢優先」。"));
         if let Some(s) = self.shared.lock().display_stat.clone() {
@@ -1096,6 +1106,10 @@ fn single_instance() {
 }
 
 /// 碼率選項（Mbps）；0＝依用途自動
+/// 取得畫面時的聲音選項
+fn audio_label(v: u8) -> String {
+    match v { 1 => t!("兩邊都響").to_string(), 2 => t!("不傳聲音").to_string(), _ => t!("只在這台播（對方靜音）").to_string() }
+}
 const MBPS: [u32; 8] = [0, 5, 10, 20, 30, 50, 80, 120];
 
 fn main() {

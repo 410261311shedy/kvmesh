@@ -316,7 +316,7 @@ pub fn stream_args(cfg: &crate::core::Config, w: i32, h: i32) -> Vec<String> {
     let px = match cfg.disp_res { 1 => native, 2 => 1920 * 1080, 3 => 1600 * 900, 4 => 1280 * 720, _ => auto_px }.min(native);
     let fps = if cfg.disp_fps == 0 { fps } else { cfg.disp_fps.clamp(5, 120) };
     vec!["--fps".into(), fps.to_string(), "--start".into(), start.to_string(), "--mbps".into(), max.to_string(),
-         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string()]
+         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string(), "--audio".into(), cfg.disp_audio.to_string()]
 }
 
 /// 把串流統計轉成好讀的一句話

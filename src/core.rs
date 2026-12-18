@@ -107,6 +107,9 @@ pub struct Config {
     pub disp_fps: u32,
     /// 碼率（Mbps）：0＝依用途自動；其他＝固定從這個碼率開始（網路塞住時仍會暫時降）
     pub disp_mbps: u32,
+    /// 取得畫面時的聲音：0＝只在這台播、對方喇叭靜音；1＝兩邊都響；2＝不傳聲音
+    #[serde(default)]
+    pub disp_audio: u8,
     /// 介面語言：空字串＝跟隨系統；zh、en、ja、ko、es
     pub lang: String,
     /// 自訂快捷鍵
@@ -195,6 +198,7 @@ impl Default for Config {
             disp_res: 0,
             disp_fps: 0,
             disp_mbps: 0,
+            disp_audio: 0,
             lang: String::new(),
             hotkeys: Hotkeys::default(),
         }
