@@ -67,6 +67,8 @@ pub fn last_frame_age() -> Option<Duration> {
 pub static SHOW_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 解碼方式（見 Config::disp_dec）；改了接收端會在下一張重建解碼器
 pub static DEC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 測試用：暫時指定編碼方式（-1＝照設定）
+pub static ENC_TEST: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 前向錯誤更正（Reed-Solomon，見 fec.rs）：一張畫格的封包每 fec::GROUP 個一組，每組配幾個同位封包（type 7，idx = 組號<<8 | 第幾個）。
 /// 某組缺的資料封包數 ≤ 收到的同位封包數：補回來
@@ -397,7 +399,7 @@ pub fn stream_args(cfg: &crate::core::Config, w: i32, h: i32) -> Vec<String> {
     let px = match cfg.disp_res { 1 => native, 2 => 1920 * 1080, 3 => 1600 * 900, 4 => 1280 * 720, _ => auto_px }.min(native);
     let fps = if cfg.disp_fps == 0 { fps } else { cfg.disp_fps.clamp(5, 120) };
     vec!["--fps".into(), fps.to_string(), "--start".into(), start.to_string(), "--mbps".into(), max.to_string(),
-         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string(), "--audio".into(), cfg.disp_audio.to_string(), "--enc".into(), cfg.disp_enc.to_string()]
+         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string(), "--audio".into(), cfg.disp_audio.to_string(), "--enc".into(), { let t = ENC_TEST.load(std::sync::atomic::Ordering::SeqCst); if t >= 0 { t as u8 } else { cfg.disp_enc } }.to_string()]
 }
 
 /// 把串流統計轉成好讀的一句話

@@ -194,6 +194,11 @@ pub fn watch_focus() {
     });
 }
 
+/// 取得畫面中把滑鼠鍵盤交回本機（串流照常，選單打開）
+pub fn release_to_local() {
+    if let Some(e) = ENGINE.get() { e.lock().unwrap().set_menu(true); }
+}
+
 /// 結束取得畫面：停串流、游標回本機正中央
 pub fn end_view() {
     if let Some(e) = ENGINE.get() { e.lock().unwrap().end_view(); }

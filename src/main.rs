@@ -1222,7 +1222,18 @@ fn single_instance() {
             std::thread::spawn(move || {
                 for mut s in l.incoming().flatten() {
                     let mut b = [0u8; 4];
-                    if s.read_exact(&mut b).is_ok() && &b == b"QUIT" { std::process::exit(0); }
+                    if s.read_exact(&mut b).is_err() { continue; }
+                    // 只有本機連得進來（127.0.0.1）：測試用指令，不用點滑鼠就能取得畫面、交回滑鼠、結束
+                    let mut rest = String::new();
+                    match &b {
+                        b"QUIT" => std::process::exit(0),
+                        b"VIEW" => { let _ = s.read_to_string(&mut rest); server::view_now(rest.trim()); }
+                        b"MENU" => server::release_to_local(),
+                        b"ENDV" => server::end_view(),
+                        // ENC0／ENC1／ENC2：測試時暫時換編碼方式（不存設定），串流重連
+                        [b'E', b'N', b'C', d] if d.is_ascii_digit() => { display::ENC_TEST.store((d - b'0') as i8, std::sync::atomic::Ordering::SeqCst); server::recast(); }
+                        _ => {}
+                    }
                 }
             });
             return;
