@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::*;
 pub struct Sender { stop: Arc<AtomicBool> }
 
 /// 硬體編碼優先，開不起來才用 openh264
-enum Enc { Hw(crate::mfenc::MfEncoder), Amf(crate::amfenc::AmfEncoder), Sw(Encoder) }
+enum Enc { Hw(crate::mfenc::MfEncoder), Amf(crate::amfenc::AmfEncoder), Nv(crate::nvenc::NvEncoder), Sw(Encoder) }
 
 impl Drop for Sender {
     fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
@@ -204,13 +204,20 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                                     Err(e) => { sh.log(format!("投屏：AMF 直接編碼無法使用（{}），改用 Media Foundation", e.message())); amf_failed = true; }
                                 }
                             }
+                            // NVIDIA：直接呼叫 NVENC（碼率即時生效）
+                            if d.vendor == 0x10DE && !amf_failed {
+                                match crate::nvenc::NvEncoder::new(&d._dev, ew, eh, fps as u32, cur_rate as u32) {
+                                    Ok(e) => return Ok((c, Enc::Nv(e))),
+                                    Err(e) => { sh.log(format!("投屏：NVENC 直接編碼無法使用（{}），改用 Media Foundation", e.message())); amf_failed = true; }
+                                }
+                            }
                             crate::mfenc::MfEncoder::new_gpu(ew, eh, fps as u32, cur_rate as u32, &d._dev, d.luid).map(|e| (c, Enc::Hw(e)))
                         })
                         .map_err(|e| e.message())
                 } else if no_cursor_gpu_failed { Err("GPU 路線剛才出錯".into()) } else { Err("要把游標畫進畫面，只能在 CPU 上畫".into()) };
                 let hw = match gpu_try {
                     Ok((c, e)) => {
-                        let n = match &e { Enc::Hw(m) => m.name.clone(), Enc::Amf(a) => a.name.clone(), Enc::Sw(_) => String::new() };
+                        let n = match &e { Enc::Hw(m) => m.name.clone(), Enc::Amf(a) => a.name.clone(), Enc::Nv(a) => a.name.clone(), Enc::Sw(_) => String::new() };
                         sh.log(format!("投屏：全程 GPU（{n}：擷取、縮放、轉色、編碼都在同一顆顯示卡上）"));
                         gpu = Some(c);
                         Ok(e)
@@ -306,6 +313,19 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                         }
                     }
                 }
+                Enc::Nv(e) => {
+                    if force { e.force_key(); }
+                    let r = match &tex { Some(t) => e.encode_tex(t), None => Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), "NVENC 只走 GPU 路線")) };
+                    match r {
+                        Ok(Some(v)) => v,
+                        Ok(None) => { stat.lock().unwrap().miss += 1; last_enc = Instant::now(); continue; }
+                        Err(err) => {
+                            sh.log(format!("投屏：NVENC 編碼出錯（{err}），改用 Media Foundation"));
+                            amf_failed = true;
+                            enc = None; continue;
+                        }
+                    }
+                }
                 Enc::Sw(e) => {
                     if force { e.force_intra_frame(); }
                     let Ok(bs) = e.encode(&yuv) else { need_key.store(true, Ordering::SeqCst); continue };
@@ -341,6 +361,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
                 pace_rate.store(cur_rate as u64, Ordering::Relaxed);
                 if let Some(Enc::Amf(e)) = &mut enc { e.set_rate(cur_rate as u32); enc_rate = cur_rate; }
+                if let Some(Enc::Nv(e)) = &mut enc { e.set_rate(cur_rate as u32); enc_rate = cur_rate; }
                 if let Some(Enc::Hw(e)) = &enc {
                     // 有些硬體編碼器（NVIDIA）串流中改碼率不會生效：差距大就重建編碼器
                     let far = cur_rate / enc_rate > 2.0 || enc_rate / cur_rate > 2.0;

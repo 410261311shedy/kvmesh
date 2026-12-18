@@ -15,6 +15,10 @@ mod winsend;
 mod mfenc;
 #[cfg(windows)]
 mod amfenc;
+#[cfg(windows)]
+mod nvenc;
+#[cfg(windows)]
+mod nvenc_abi;
 mod fast;
 mod files;
 mod plat;
