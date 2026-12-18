@@ -61,6 +61,17 @@ struct App {
     disp_gap: f32,
     ui_prev: Option<std::time::Instant>, ui_sum: f32, ui_n: u32, up_sum: f32,
     disp_fps: f32,
+    /// 靈動島展開後的內容高度（量到後記住）
+    island_h: f32,
+    /// 靈動島彈簧動畫：目前位置（0 收合～1 展開）與速度
+    isl_x: f32,
+    isl_v: f32,
+    /// 串流前主視窗的位置大小（串流結束還原；Mac 才用）
+    #[allow(dead_code)]
+    disp_restore: Option<egui::Rect>,
+    /// Mac：串流開始後還要把視窗推到螢幕最上面幾次
+    #[allow(dead_code)]
+    disp_fix: u32,
     disp_rect: egui::Rect,
     disp_n: u32,
     disp_win: std::time::Instant,
@@ -114,7 +125,7 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         shared.lock().repaint = Some(Box::new(move || ctx.request_repaint()));
         let cfg = shared.lock().cfg.clone();
-        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, ui_prev: None, ui_sum: 0.0, ui_n: 0, up_sum: 0.0, disp_fps: 0.0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
+        let mut app = App { shared, cfg, manual_ip: String::new(), drag: None, started: false, layout_rev: 0, waiting_perm: false, last_try: std::time::Instant::now(), _tray: tray, tray_hint: false, disp_tex: None, disp_full: false, disp_last: None, disp_gap: 0.0, ui_prev: None, ui_sum: 0.0, ui_n: 0, up_sum: 0.0, disp_fps: 0.0, island_h: 300.0, isl_x: 0.0, isl_v: 0.0, disp_restore: None, disp_fix: 0, disp_rect: egui::Rect::NOTHING, disp_n: 0, disp_win: std::time::Instant::now(), tab: PREVIEW_TAB.load(std::sync::atomic::Ordering::Relaxed), hk_msg: None };
         if app.cfg.start_hidden && app._tray.is_some() { cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)); }
         if app.cfg.autostart { app.start(); }
         app
@@ -189,6 +200,24 @@ impl App {
         if on != self.disp_full {
             self.disp_full = on;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            #[cfg(target_os = "macos")]
+            {
+                // Mac：不用系統全螢幕（它會把畫面放在瀏海下面、瀏海那條不歸我們）；
+                // 改成無邊框視窗蓋滿整個螢幕並隱藏選單列和 Dock，瀏海兩邊用來顯示狀態
+                plat::set_kiosk(on);
+                if on {
+                    self.disp_restore = ctx.input(|i| i.viewport().outer_rect);
+                    self.disp_fix = 30;
+                    let (w, h) = plat::screen_size();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(0.0, 0.0)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w as f32, h as f32)));
+                } else if let Some(r) = self.disp_restore.take() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(r.size()));
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
             // 串流畫面要在最前面：被別的視窗蓋住時 macOS 會停止更新它，畫面就卡住
             if on { ctx.send_viewport_cmd(egui::ViewportCommand::Focus); }
@@ -196,6 +225,17 @@ impl App {
             if !on { self.disp_tex = None; }
         }
         if !on { return false; }
+        // 選單列剛隱藏時 macOS 還會把視窗限制在選單列下面：前幾個畫面持續把視窗推到最上面
+        #[cfg(target_os = "macos")]
+        if self.disp_fix > 0 {
+            self.disp_fix -= 1;
+            let (w, h) = plat::screen_size();
+            if ctx.input(|i| i.viewport().outer_rect).map_or(true, |r| r.min.y.abs() > 0.5) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(0.0, 0.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w as f32, h as f32)));
+            }
+            ctx.request_repaint();
+        }
         let Some(rx) = display::rx() else { return false };
         // 每次畫面更新畫一張；後面還有排隊的就馬上要求下一次更新
         let (fresh, more) = { let mut q = rx.frame.lock().unwrap(); let f = q.pop_front(); (f, !q.is_empty()) };
@@ -218,8 +258,9 @@ impl App {
         let r = ui.max_rect().expand(20.0);
         ui.painter().rect_filled(r, 0.0, Color32::BLACK);
         if let Some(t) = &self.disp_tex {
-            // 等比例置中（Windows 16:9 投到 Mac 16:10 時不拉伸）
-            let full = ctx.content_rect();
+            // 等比例置中（Windows 16:9 投到 Mac 16:10 時不拉伸）；有瀏海時從黑帶下面開始，狀態顯示在瀏海兩邊
+            let mut full = ctx.content_rect();
+            full.min.y += plat::notch().0;
             let [tw, th] = t.resolution();
             let s = (full.width() / tw as f32).min(full.height() / th as f32);
             let dst = egui::Rect::from_center_size(full.center(), Vec2::new(tw as f32 * s, th as f32 * s));
@@ -264,96 +305,162 @@ impl App {
     }
 
     #[allow(deprecated)]
-    /// 串流中的浮動狀態列＋選單（像 Parsec）：主控端按 Ctrl+Alt+S 叫出，游標暫時回到本機
+    /// 串流中的靈動島：平常是畫面上方正中間的黑色膠囊（名稱、張數、連線狀態），
+    /// 點一下用彈簧動畫展開成選項卡片；Esc 或點上方標題收合。主控端也可以按 Ctrl+Alt+S 叫出
     fn stream_overlay(&mut self, ui: &mut egui::Ui) {
         use std::sync::atomic::Ordering::SeqCst;
         let ctx = ui.ctx().clone();
         let (is_master, peer) = { let st = self.shared.lock(); (st.is_master, st.active.clone().filter(|a| a != "本機")) };
-        let open = display::MENU.load(SeqCst);
-        let key = if cfg!(target_os = "macos") { "Control+Option+S" } else { "Ctrl+Alt+S" };
-        // 貼著畫面的上緣（Mac 全螢幕時最上面是瀏海／選單列，放那裡會被擋）
-        let full = if self.disp_rect.is_positive() { self.disp_rect } else { ctx.content_rect() };
         let name = peer.clone().unwrap_or_else(|| t!("對方").to_string());
-        let label = format!("{}  ·  {:.0} fps  ·  {} {}", name, self.disp_fps, key, t!("選單"));
-        let pill = egui::Area::new(egui::Id::new("kv_pill")).order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(full.center().x - 150.0, full.top() + 10.0))
-            .show(&ctx, |ui| {
-                egui::Frame::new().fill(Color32::from_black_alpha(if open { 220 } else { 150 })).corner_radius(14.0)
-                    .inner_margin(egui::Margin::symmetric(14, 6)).show(ui, |ui| {
-                        ui.set_width(272.0);
-                        ui.add(egui::Label::new(egui::RichText::new(label).color(Color32::WHITE).size(13.0)).sense(egui::Sense::click()))
-                    }).inner
-            }).inner;
-        let pr = pill.rect.expand2(Vec2::new(14.0, 6.0));
-        *display::PILL_RECT.lock().unwrap() = [pr.left(), pr.top(), pr.width(), pr.height()];
         let panel = display::PANEL.load(SeqCst);
-        if pill.clicked() {
+        // 彈簧動畫（參考 boring.notch 的手感：展開反應 0.42 秒、阻尼 0.8 會稍微彈一下；收合 0.45 秒、阻尼 1 不回彈）
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+        let target = if panel { 1.0 } else { 0.0 };
+        let (resp, damp) = if panel { (0.42f32, 0.8f32) } else { (0.45, 1.0) };
+        let k = (2.0 * std::f32::consts::PI / resp).powi(2);
+        let c = 4.0 * std::f32::consts::PI * damp / resp;
+        for _ in 0..4 {
+            let h = dt / 4.0;
+            let a = -k * (self.isl_x - target) - c * self.isl_v;
+            self.isl_v += a * h;
+            self.isl_x += self.isl_v * h;
+        }
+        if (self.isl_x - target).abs() < 0.001 && self.isl_v.abs() < 0.01 { self.isl_x = target; self.isl_v = 0.0; } else { ctx.request_repaint(); }
+        let s = self.isl_x.max(0.0);
+        let content_a = ((s - 0.6) / 0.4).clamp(0.0, 1.0);
+        // 瀏海：黑帶高度、瀏海左右緣（沒有瀏海時高度 0：平常完全隱藏，游標碰到上緣才滑出來）
+        let (nh, nl, nr) = plat::notch();
+        let has_notch = nh > 0.0;
+        let scr = ctx.content_rect();
+        let cx = if has_notch { (nl + nr) / 2.0 } else { scr.center().x };
+        let side = 150.0f32;
+        // 收合時佔用的區域：瀏海加左右兩邊的狀態文字（Windows：上緣一條細區域，碰到才出現）
+        let (cw, ch) = if has_notch { (nr - nl + side * 2.0, nh) } else { (260.0f32, 30.0f32) };
+        let shown = has_notch || display::MENU.load(SeqCst) || s > 0.01;
+        let ew = 420.0f32;
+        let eh = (if has_notch { nh } else { 0.0 }) + self.island_h.max(120.0);
+        let w = cw + (ew - cw) * s;
+        let h = ch + (eh - ch) * s;
+        let top = scr.top();
+        let rect = egui::Rect::from_min_size(egui::pos2(cx - w / 2.0, top), Vec2::new(w, h.max(1.0)));
+        let radius = (h / 2.0).min(10.0 + 18.0 * s);
+        let corners = egui::CornerRadius { nw: 0, ne: 0, sw: radius as u8, se: radius as u8 };
+        // 偵測區：游標碰到這裡就把游標交回本機（Windows 沒顯示時是上緣 6 點高的一條）
+        let hot_h = if shown { if panel { h } else { ch } } else { 6.0 };
+        *display::PILL_RECT.lock().unwrap() = [cx - cw / 2.0, top, cw, hot_h];
+        let mut close = false;
+        let mut changed = false;
+        let mut stop = false;
+        let mut home = false;
+        let mut toggle = false;
+        if !shown { return; }
+        egui::Area::new(egui::Id::new("kv_island_area")).order(egui::Order::Foreground).fixed_pos(rect.min).show(&ctx, |ui| {
+            let (r, resp) = ui.allocate_exact_size(rect.size(), egui::Sense::click());
+            let p = ui.painter();
+            // 純黑本體：上緣貼齊螢幕頂端、只有下面圓角，跟瀏海連成一塊；有瀏海時收合狀態就是那條黑帶本身
+            if s > 0.02 { p.rect_filled(r.translate(Vec2::new(0.0, 5.0)), corners, Color32::from_black_alpha((70.0 * s) as u8)); }
+            if !has_notch || s > 0.001 { p.rect_filled(r, corners, Color32::BLACK); }
+            // 收合時的內容：燈號＋名稱在瀏海左邊、張數在右邊（沒有瀏海時排在膠囊裡）
+            let pill_a = (1.0 - s / 0.35).clamp(0.0, 1.0);
+            if pill_a > 0.0 {
+                let a = (pill_a * 255.0) as u8;
+                let fps = self.disp_fps;
+                let dot = if fps >= 50.0 { Color32::from_rgb(52, 199, 89) } else if fps >= 20.0 { Color32::from_rgb(255, 204, 0) } else { Color32::from_rgb(255, 69, 58) };
+                let cy = top + ch / 2.0;
+                let (lx, rx) = if has_notch { (nl - 12.0, nr + 12.0) } else { (r.center().x - 6.0, r.center().x + 6.0) };
+                let ng = p.layout_no_wrap(name.clone(), egui::FontId::proportional(13.0), Color32::from_white_alpha(a));
+                let nx = if has_notch { lx - ng.size().x } else { r.left() + 30.0 };
+                p.galley(egui::pos2(nx, cy - ng.size().y / 2.0), ng, Color32::WHITE);
+                p.circle_filled(egui::pos2(nx - 10.0, cy), 4.0, dot.gamma_multiply(pill_a));
+                let fx = if has_notch { rx } else { r.right() - 16.0 };
+                let al = if has_notch { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER };
+                p.text(egui::pos2(fx, cy), al, format!("{fps:.0} fps"), egui::FontId::monospace(12.0), Color32::from_white_alpha((a as f32 * 0.8) as u8));
+                let _ = (lx, rx);
+            }
+            if !panel && resp.clicked() { toggle = true; }
+            // 展開時的內容
+            if content_a > 0.0 {
+                let mut inner = r.shrink2(Vec2::new(18.0, 14.0));
+                if has_notch { inner.min.y += nh - 6.0; }
+                let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+                cui.multiply_opacity(content_a);
+                cui.visuals_mut().override_text_color = Some(Color32::from_gray(235));
+                cui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_gray(38);
+                cui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::from_gray(55);
+                cui.visuals_mut().widgets.active.weak_bg_fill = Color32::from_gray(70);
+                cui.visuals_mut().selection.bg_fill = Color32::from_rgb(10, 132, 255);
+                cui.visuals_mut().window_fill = Color32::from_gray(28);
+                cui.visuals_mut().extreme_bg_color = Color32::from_gray(28);
+                let y0 = cui.cursor().top();
+                let head = cui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(t!("{} 的畫面", name)).strong().size(16.0).color(Color32::WHITE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let dec = display::rx().map_or(0.0, |r| r.stat.lock().unwrap().1);
+                        ui.label(egui::RichText::new(format!("{:.0} fps · {dec:.1} ms", self.disp_fps)).monospace().size(12.0).color(Color32::from_gray(160)));
+                    });
+                }).response;
+                if head.interact(egui::Sense::click()).clicked() { close = true; }
+                if is_master {
+                    cui.add_space(10.0);
+                    cui.horizontal_wrapped(|ui| {
+                        for (i, n) in [t!("自動"), t!("流暢優先"), t!("畫質優先"), t!("靜態畫面")].iter().enumerate() {
+                            let b = egui::Button::selectable(self.cfg.disp_preset == i as u8, egui::RichText::new(*n).size(13.0)).corner_radius(12.0).min_size(Vec2::new(78.0, 26.0));
+                            if ui.add(b).clicked() && self.cfg.disp_preset != i as u8 { self.cfg.disp_preset = i as u8; changed = true; }
+                        }
+                    });
+                    cui.add_space(8.0);
+                    egui::Grid::new("island_opts").num_columns(2).spacing([12.0, 8.0]).show(&mut cui, |ui| {
+                        let auto = t!("依用途自動").to_string();
+                        let res = [auto.clone(), t!("原生").to_string(), "1080p".into(), "900p".into(), "720p".into()];
+                        ui.label(t!("解析度"));
+                        egui::ComboBox::from_id_salt("i_res").width(150.0).selected_text(res[self.cfg.disp_res.min(4) as usize].clone()).show_ui(ui, |ui| {
+                            for (i, r) in res.iter().enumerate() { changed |= ui.selectable_value(&mut self.cfg.disp_res, i as u8, r.clone()).changed(); }
+                        });
+                        ui.end_row();
+                        let fl = |f: u32| if f == 0 { auto.clone() } else { format!("{f} fps") };
+                        ui.label(t!("幀率"));
+                        egui::ComboBox::from_id_salt("i_fps").width(150.0).selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
+                            for f in [0u32, 120, 60, 30, 15] { changed |= ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)).changed(); }
+                        });
+                        ui.end_row();
+                        let ml = |m: u32| if m == 0 { auto.clone() } else { format!("{m} Mbps") };
+                        ui.label(t!("碼率"));
+                        egui::ComboBox::from_id_salt("i_mbps").width(150.0).selected_text(ml(self.cfg.disp_mbps)).show_ui(ui, |ui| {
+                            for m in MBPS { changed |= ui.selectable_value(&mut self.cfg.disp_mbps, m, ml(m)).changed(); }
+                        });
+                        ui.end_row();
+                    });
+                    cui.add_space(2.0);
+                    cui.label(egui::RichText::new(t!("改了立刻套用，畫面會重新連一下")).size(11.0).color(Color32::from_gray(130)));
+                }
+                cui.add_space(10.0);
+                cui.horizontal(|ui| {
+                    let pillb = |s: String| egui::Button::new(egui::RichText::new(s).size(13.0)).corner_radius(13.0).min_size(Vec2::new(0.0, 28.0));
+                    if ui.add(pillb(t!("繼續操作（Esc）").to_string())).clicked() { close = true; }
+                    if is_master && peer.is_some() && ui.add(pillb(t!("回到本機").to_string())).clicked() { home = true; }
+                    if is_master && peer.is_some() && ui.add(pillb(t!("停止取得畫面").to_string()).fill(Color32::from_rgb(120, 30, 30))).clicked() { stop = true; }
+                });
+                // 記下內容實際高度，下次展開剛好包住
+                let used = cui.min_rect().bottom() - y0 + 30.0;
+                if panel && s >= 0.99 && (used - self.island_h).abs() > 1.0 { self.island_h = used; ctx.request_repaint(); }
+            }
+        });
+        if toggle {
             if is_master && !display::MENU.load(SeqCst) { server::stream_menu(true); }
             if !is_master { display::MENU.store(true, SeqCst); }
-            display::PANEL.store(!panel, SeqCst);
+            display::PANEL.store(true, SeqCst);
         }
         // 用系統的游標位置：游標剛被移過來時 egui 還沒收到移動事件，位置是舊的
         let pointer = { let (x, y) = plat::cursor(); Some(egui::pos2(x as f32, y as f32)) };
         let settled = display::MENU_AT.lock().unwrap().map_or(true, |t| t.elapsed().as_millis() > 250);
-        // 游標只是停在浮動列（面板沒展開）：一離開浮動列就回到對方畫面繼續操作
+        // 游標只是停在靈動島上（沒展開）：一離開就回到對方畫面繼續操作
         if is_master && display::MENU.load(SeqCst) && !display::PANEL.load(SeqCst) && !display::AWAY.load(SeqCst) {
             if let Some(p) = pointer { if settled && !display::on_pill(p.x, p.y) { server::resume_at(p.x, p.y); } }
             ctx.request_repaint();
             return;
         }
-        if !display::PANEL.load(SeqCst) { return; }
+        if !panel { return; }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        let mut close = false;
-        let mut changed = false;
-        let mut stop = false;
-        let mut home = false;
-        egui::Area::new(egui::Id::new("kv_menu")).order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(full.center().x - 170.0, full.top() + 50.0))
-            .show(&ctx, |ui| {
-                egui::Frame::popup(ui.style()).inner_margin(14).show(ui, |ui| {
-                    ui.set_width(340.0);
-                    ui.label(egui::RichText::new(t!("{} 的畫面", name)).strong().size(16.0));
-                    let dec = display::rx().map_or(0.0, |r| r.stat.lock().unwrap().1);
-                    hint(ui, &t!("{} fps · 解碼 {} ms", format!("{:.0}", self.disp_fps), format!("{dec:.1}")));
-                    if is_master {
-                        ui.add_space(6.0);
-                        ui.label(t!("用途"));
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, n) in [t!("自動"), t!("流暢優先"), t!("畫質優先"), t!("靜態畫面")].iter().enumerate() {
-                                if ui.selectable_label(self.cfg.disp_preset == i as u8, *n).clicked() && self.cfg.disp_preset != i as u8 {
-                                    self.cfg.disp_preset = i as u8; changed = true;
-                                }
-                            }
-                        });
-                        let res = [t!("依用途自動"), t!("原生"), "1080p", "900p", "720p"];
-                        ui.horizontal(|ui| {
-                            ui.label(t!("解析度"));
-                            egui::ComboBox::from_id_salt("m_res").selected_text(res[self.cfg.disp_res.min(4) as usize]).show_ui(ui, |ui| {
-                                for (i, r) in res.iter().enumerate() { changed |= ui.selectable_value(&mut self.cfg.disp_res, i as u8, *r).changed(); }
-                            });
-                            ui.label(t!("幀率"));
-                            let fl = |f: u32| if f == 0 { t!("依用途自動").to_string() } else { format!("{f} fps") };
-                            egui::ComboBox::from_id_salt("m_fps").selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
-                                for f in [0u32, 120, 60, 30, 15] { changed |= ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)).changed(); }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(t!("碼率"));
-                            let ml = |m: u32| if m == 0 { t!("依用途自動").to_string() } else { format!("{m} Mbps") };
-                            egui::ComboBox::from_id_salt("m_mbps").selected_text(ml(self.cfg.disp_mbps)).show_ui(ui, |ui| {
-                                for m in MBPS { changed |= ui.selectable_value(&mut self.cfg.disp_mbps, m, ml(m)).changed(); }
-                            });
-                        });
-                        hint(ui, t!("改了立刻套用，畫面會重新連一下"));
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t!("繼續操作（Esc）")).clicked() { close = true; }
-                        if is_master && peer.is_some() && ui.button(t!("回到本機")).clicked() { home = true; }
-                        if is_master && peer.is_some() && ui.button(t!("停止取得畫面")).clicked() { stop = true; }
-                    });
-                });
-            });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) { close = true; }
         if changed {
             self.commit();
@@ -363,7 +470,6 @@ impl App {
             let (w, h) = plat::screen_size();
             server::leave_to_local(w / 2, h / 2);
         } else if stop {
-            let _ = &peer;
             server::end_view();
         } else if close {
             if is_master {

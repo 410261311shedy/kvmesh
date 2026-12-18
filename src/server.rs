@@ -550,7 +550,9 @@ impl Engine {
         };
         // 告訴對方本機螢幕大小，讓它切成一樣的比例（全螢幕不留黑邊）
         let mut args = args;
-        args.extend(["--fit".into(), self.size.0.to_string(), self.size.1.to_string(), "--nocursor".into()]);
+        // 串流畫面在瀏海那條黑帶下面：比例要扣掉黑帶
+        let notch_h = crate::plat::notch().0 as i32;
+        args.extend(["--fit".into(), self.size.0.to_string(), (self.size.1 - notch_h).to_string(), "--nocursor".into()]);
         if old.is_some() && self.casting == old {
             crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(c) = old.as_ref().and_then(|o| self.clients.get(o)) { let _ = c.tx.send(Msg::CastStop); }

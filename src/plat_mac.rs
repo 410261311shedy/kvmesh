@@ -339,6 +339,40 @@ pub fn no_app_nap() {
     }
 }
 
+/// 瀏海：(上方黑帶高度, 瀏海左緣 x, 瀏海右緣 x)，單位是點；沒有瀏海時高度是 0
+pub fn notch() -> (f32, f32, f32) {
+    #[repr(C)] #[derive(Clone, Copy, Default)] struct Ins { top: f64, left: f64, bottom: f64, right: f64 }
+    #[repr(C)] #[derive(Clone, Copy, Default)] struct R { x: f64, y: f64, w: f64, h: f64 }
+    unsafe {
+        let send_id: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_bool: extern "C" fn(Ref, Ref, Ref) -> bool = std::mem::transmute(objc_msgSend as *const ());
+        let send_ins: extern "C" fn(Ref, Ref) -> Ins = std::mem::transmute(objc_msgSend as *const ());
+        let send_r: extern "C" fn(Ref, Ref) -> R = std::mem::transmute(objc_msgSend as *const ());
+        let scr = send_id(objc_getClass(c"NSScreen".as_ptr()), sel_registerName(c"mainScreen".as_ptr()));
+        if scr.is_null() { return (0.0, 0.0, 0.0); }
+        // macOS 12 以前沒有這些屬性
+        if !send_bool(scr, sel_registerName(c"respondsToSelector:".as_ptr()), sel_registerName(c"auxiliaryTopLeftArea".as_ptr())) { return (0.0, 0.0, 0.0); }
+        let ins = send_ins(scr, sel_registerName(c"safeAreaInsets".as_ptr()));
+        if ins.top <= 0.0 { return (0.0, 0.0, 0.0); }
+        let l = send_r(scr, sel_registerName(c"auxiliaryTopLeftArea".as_ptr()));
+        let r = send_r(scr, sel_registerName(c"auxiliaryTopRightArea".as_ptr()));
+        let fr = send_r(scr, sel_registerName(c"frame".as_ptr()));
+        let (nl, nr) = if l.w > 0.0 && r.w > 0.0 { (l.w, fr.w - r.w) } else { (fr.w / 2.0 - 100.0, fr.w / 2.0 + 100.0) };
+        (ins.top as f32, nl as f32, nr as f32)
+    }
+}
+
+/// 串流時：隱藏選單列和 Dock（只在 KVMesh 是前景程式時有效，切走就自動恢復）
+pub fn set_kiosk(on: bool) {
+    unsafe {
+        let send_id: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_u: extern "C" fn(Ref, Ref, u64) = std::mem::transmute(objc_msgSend as *const ());
+        let app = send_id(objc_getClass(c"NSApplication".as_ptr()), sel_registerName(c"sharedApplication".as_ptr()));
+        // NSApplicationPresentationHideDock(2) | HideMenuBar(8)
+        send_u(app, sel_registerName(c"setPresentationOptions:".as_ptr()), if on { 2 | 8 } else { 0 });
+    }
+}
+
 /// KVMesh 是不是目前的前景程式（三指滑到別的桌面、點了別的程式時會變成 false）
 pub fn app_active() -> bool {
     unsafe {

@@ -92,7 +92,10 @@ pub fn to_remote(x: f32, y: f32, w: f64, h: f64) -> (f64, f64) {
 /// 在浮動列上：浮動列上方（往上推過頭、瀏海那一條）也算，只有往下或往左右離開才算離開
 pub fn on_pill(x: f32, y: f32) -> bool {
     let r = *PILL_RECT.lock().unwrap();
-    r[2] > 0.0 && x >= r[0] - 2.0 && x <= r[0] + r[2] + 2.0 && y <= r[1] + r[3] + 2.0
+    // 串流畫面上下有黑邊時，畫面上緣比靈動島低：游標推到畫面上緣也算碰到
+    let v = *VIEW_RECT.lock().unwrap();
+    let bottom = (r[1] + r[3]).max(if v[2] > 0.0 { v[1] } else { 0.0 });
+    r[2] > 0.0 && x >= r[0] - 2.0 && x <= r[0] + r[2] + 2.0 && y <= bottom + 2.0
 }
 
 /// 有串流進來（2 秒內有畫面）

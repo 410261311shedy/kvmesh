@@ -211,6 +211,9 @@ pub fn start_capture(cb: Cb) -> Result<(), String> {
 /// 實際像素是點的幾倍：Windows 這裡回報的就是像素
 pub fn screen_scale() -> f64 { 1.0 }
 
+/// 瀏海：Windows 沒有
+pub fn notch() -> (f32, f32, f32) { (0.0, 0.0, 0.0) }
+
 pub fn screen_size() -> (i32, i32) { unsafe { (GetSystemMetrics(0), GetSystemMetrics(1)) } }
 
 #[repr(C)] struct RECTI { l: i32, t: i32, r: i32, b: i32 }
