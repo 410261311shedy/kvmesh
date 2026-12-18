@@ -294,12 +294,17 @@ impl Dec {
     fn decode(&mut self, data: &[u8], px: &mut Vec<eframe::egui::Color32>) -> Result<Option<(usize, usize)>, ()> {
         #[cfg(target_os = "macos")]
         if let Dec::Vt(d, fails) = self {
-            match d.decode(data, px) {
+            let r = d.decode(data, px);
+            // 連續收到畫面卻解不出來（例如對方解析度來回切換後解碼器卡住），也當作失敗處理
+            let r = match r { Ok(None) if !data.is_empty() => Err(0), x => x };
+            match r {
                 Ok(r) => { *fails = 0; return Ok(r); }
                 Err(_) => {
                     *fails += 1;
+                    // 第 5 次：整個重建硬體解碼器，從下一張關鍵畫格重新開始
+                    if *fails == 5 { *d = crate::macvt::VtDecoder::new(); }
                     // 硬體解碼一直失敗：換回軟體解碼（下一張關鍵畫格開始）
-                    if *fails >= 10 { if let Ok(o) = openh264::decoder::Decoder::new() { *self = Dec::Oh(o); } }
+                    if *fails >= 40 { if let Ok(o) = openh264::decoder::Decoder::new() { *self = Dec::Oh(o); } }
                     return Err(());
                 }
             }
