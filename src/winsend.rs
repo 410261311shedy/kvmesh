@@ -102,9 +102,9 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             crate::plat::boost_thread();
             while let Ok((data, fno, key, ts)) = send_rx.recv() {
                 let t = Instant::now();
-                // 用目前碼率的 2 倍送：一張畫格在大約半個畫格時間內送完，又不會一次灌爆
-                let r = pace_rate.load(Ordering::Relaxed) as f64 * 2.0 / 3.0;
-                send_frame(&sock, &data, fno, key, ts, r.max(2e6));
+                // 用目前碼率的 3 倍送，但至少 20 Mbps：碼率低時關鍵畫格不能慢慢送（會多好幾百毫秒延遲）
+                let r = (pace_rate.load(Ordering::Relaxed) as f64 * 3.0).max(20e6) / 3.0;
+                send_frame(&sock, &data, fno, key, ts, r);
                 stat.lock().unwrap().send += t.elapsed().as_secs_f64() * 1000.0;
             }
         });
@@ -134,6 +134,11 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         // 目前硬體編碼器建立時用的碼率
         let mut enc_rate = cur_rate;
         let mut base_lat = f64::MAX;
+        let mut last_rebuild = Instant::now();
+        // GPU 路線：擷取、縮放、轉色、編碼都在同一顆顯示卡上（None＝CPU 路線）
+        let mut gpu: Option<crate::mfenc::GpuConv> = None;
+        // GPU 路線出過錯：這次串流之後都走 CPU，不要一直重試
+        let mut no_cursor_gpu_failed = false;
         while !st.load(Ordering::SeqCst) {
             let tick = Instant::now();
             stat.lock().unwrap().loops += 1;
@@ -155,6 +160,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                                 if fit.is_some() { std::thread::sleep(Duration::from_millis(800)); continue; }
                             }
                         }
+                        // 擷取裝置換了：GPU 路線的編碼器綁在舊裝置上，要重建
+                        if gpu.is_some() { gpu = None; enc = None; }
                         dup = Some(d)
                     }
                     Err(e) => {
@@ -165,13 +172,6 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 }
             }
             let d = dup.as_mut().unwrap();
-            let t_cap = Instant::now();
-            // 有畫面在等送出時，只等到下一個送出時間點
-            let wait = if pending { interval.saturating_sub(last_enc.elapsed()).as_millis().max(1) as u32 } else { interval.as_millis() as u32 };
-            let fresh = match unsafe { d.grab(wait, &mut full) } {
-                Ok(f) => f,
-                Err(_) => { dup = None; continue; } // 解析度改變、UAC 畫面等：重建
-            };
             let (w, h) = (d.w, d.h);
             // 編碼解析度：依設定的像素上限縮小，保持比例、偶數
             let scale = (max_px / (w * h) as f64).sqrt().min(1.0);
@@ -188,8 +188,26 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     .qp(QpRange::new(10, 36)) // 不讓畫質掉到糊成一片：字要清楚
                     .num_threads(4);
                 enc_rate = cur_rate;
-                match crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32) {
-                    Ok(e) => { sh.log(format!("投屏：使用硬體編碼（{}）", e.name)); enc = Some(Enc::Hw(e)); }
+                gpu = None;
+                // 先試 GPU 路線：要求 (1) 不用把游標畫進畫面（Mac 自己畫）(2) 擷取那顆顯示卡上就有硬體編碼器 (3) 它能直接吃顯示卡紋理
+                let gpu_try = if no_cursor && !no_cursor_gpu_failed {
+                    crate::mfenc::GpuConv::new(&d._dev, &d.ctx, w as u32, h as u32, ew as u32, eh as u32)
+                        .and_then(|c| crate::mfenc::MfEncoder::new_gpu(ew, eh, fps as u32, cur_rate as u32, &d._dev, d.luid).map(|e| (c, e)))
+                        .map_err(|e| e.message())
+                } else if no_cursor_gpu_failed { Err("GPU 路線剛才出錯".into()) } else { Err("要把游標畫進畫面，只能在 CPU 上畫".into()) };
+                let hw = match gpu_try {
+                    Ok((c, e)) => {
+                        sh.log(format!("投屏：全程 GPU（{}：擷取、縮放、轉色、編碼都在同一顆顯示卡上）", e.name));
+                        gpu = Some(c);
+                        Ok(e)
+                    }
+                    Err(why) => {
+                        sh.log(format!("投屏：改走 CPU 轉色（{why}）；擷取用的顯示卡：{}", d.gpu_name));
+                        crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32)
+                    }
+                };
+                match hw {
+                    Ok(e) => { if gpu.is_none() { sh.log(format!("投屏：使用硬體編碼（{}）", e.name)); } enc = Some(Enc::Hw(e)); }
                     Err(err) => {
                         sh.log(format!("投屏：硬體編碼無法使用（{err}），改用軟體編碼"));
                         match Encoder::with_api_config(OpenH264API::from_source(), cfg) {
@@ -203,6 +221,17 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 need_key.store(true, Ordering::SeqCst);
                 sh.log(t!("延伸螢幕 {}：已開始串流（{}×{}）。在「系統設定 → 顯示器」可調整位置", name, ew, eh));
             }
+            let t_cap = Instant::now();
+            // 有畫面在等送出時，只等到下一個送出時間點
+            let wait = if pending { interval.saturating_sub(last_enc.elapsed()).as_millis().max(1) as u32 } else { interval.as_millis() as u32 };
+            let got = match &gpu {
+                Some(g) => unsafe { d.grab_gpu(wait, &g.src) },
+                None => unsafe { d.grab(wait, &mut full) },
+            };
+            let fresh = match got {
+                Ok(f) => f,
+                Err(_) => { dup = None; continue; } // 解析度改變、UAC 畫面等：重建
+            };
             let cap_ms = t_cap.elapsed().as_secs_f64() * 1000.0;
             if fresh { have = true; pending = true; }
             let key = need_key.load(Ordering::SeqCst);
@@ -211,7 +240,14 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             // 不超過設定的幀率：太早到的新畫面先留著（pending），時間到再送，不要丟掉
             if !key && last_enc.elapsed() < interval.mul_f64(0.9) { continue; }
             let t_conv = Instant::now();
-            if pending || small.is_empty() {
+            let mut tex: Option<ID3D11Texture2D> = None;
+            if let Some(g) = gpu.as_mut() {
+                let r = if pending || g.last().is_none() { pending = false; g.convert() } else { Ok(g.last().unwrap()) };
+                match r {
+                    Ok(t) => tex = Some(t),
+                    Err(e) => { sh.log(format!("投屏：GPU 轉色失敗（{e}），改走 CPU")); gpu = None; enc = None; no_cursor_gpu_failed = true; continue; }
+                }
+            } else if pending || small.is_empty() {
                 pending = false;
                 downscale(&full, w, h, d.pitch, &mut small, ew, eh);
                 let (cx, cy) = crate::plat::cursor();
@@ -228,10 +264,16 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             let (data, is_key) = match enc.as_mut().unwrap() {
                 Enc::Hw(e) => {
                     if force { e.force_key(); }
-                    match e.encode(&nv12) {
+                    let r = match &tex { Some(t) => e.encode_tex(t), None => e.encode(&nv12) };
+                    match r {
                         Ok(Some(v)) => v,
                         Ok(None) => { stat.lock().unwrap().miss += 1; last_enc = Instant::now(); continue; }
-                        Err(err) => { sh.log(format!("投屏：硬體編碼出錯（{err}），重建編碼器")); enc = None; continue; }
+                        Err(err) => {
+                            sh.log(format!("投屏：硬體編碼出錯（{err}），重建編碼器"));
+                            // GPU 路線出錯就不再試，之後走 CPU
+                            if gpu.take().is_some() { no_cursor_gpu_failed = true; }
+                            enc = None; continue;
+                        }
                     }
                 }
                 Enc::Sw(e) => {
@@ -263,13 +305,15 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 // 自動調碼率：掉包或延遲明顯變大 → 降 30%；連續 3 秒穩定 → 升 10%（上限是用途的最高碼率）
                 // 延遲基準：這條連線目前看過的最低延遲（慢慢往上放，網路變慢時基準也會跟上）
                 if e2e > 0.0 { base_lat = base_lat.min(e2e) * 0.98 + e2e.min(base_lat * 1.5) * 0.02; }
-                let congested = s.loss > 0 || (e2e > 0.0 && e2e > base_lat + 60.0);
+                // 偶爾掉一張不是壅塞（隨機掉包靠 FEC 和關鍵畫格處理）；一秒內掉 2 張以上才降碼率
+                let congested = s.loss >= 2 || (e2e > 0.0 && e2e > base_lat * 2.0 + 80.0);
                 if congested { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
                 else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
                 pace_rate.store(cur_rate as u64, Ordering::Relaxed);
                 if let Some(Enc::Hw(e)) = &enc {
                     // 有些硬體編碼器（NVIDIA）串流中改碼率不會生效：差距大就重建編碼器
-                    if (cur_rate / enc_rate - 1.0).abs() > 0.4 { enc = None; enc_rate = cur_rate; }
+                    let far = cur_rate / enc_rate > 2.0 || enc_rate / cur_rate > 2.0;
+                    if far && last_rebuild.elapsed() > Duration::from_secs(10) { enc = None; enc_rate = cur_rate; last_rebuild = Instant::now(); }
                     else { e.set_rate(cur_rate as u32); }
                 }
                 let n = s.frames.max(1) as f64;
@@ -314,16 +358,14 @@ fn send_frame(sock: &UdpSocket, data: &[u8], fno: u32, key: bool, ts: u64, rate:
         sent += 1;
         pace_wait(sent);
         crate::display::fec_add(&mut parity, part);
-        // 一組滿了或最後一包：送出這組的同位封包（只有一包的畫格不用）
+        // 一組滿了或最後一包：送出這組的同位封包（只有一包的畫格，同位封包就等於多送一份副本）
         if (i + 1) % g == 0 || i + 1 == cnt {
-            if cnt > 1 {
-                pkt.clear();
-                pkt.extend_from_slice(&header(6, key as u8, fno, (i / g) as u16, cnt as u16, ts));
-                pkt.extend_from_slice(&parity);
-                let _ = sock.send(&pkt);
-                sent += 1;
-                pace_wait(sent);
-            }
+            pkt.clear();
+            pkt.extend_from_slice(&header(6, key as u8, fno, (i / g) as u16, cnt as u16, ts));
+            pkt.extend_from_slice(&parity);
+            let _ = sock.send(&pkt);
+            sent += 1;
+            pace_wait(sent);
             parity.iter_mut().for_each(|b| *b = 0);
         }
     }
@@ -384,6 +426,10 @@ fn draw_cursor(px: &mut [u8], w: usize, h: usize, cx: i64, cy: i64) {
 
 struct Dup {
     _dev: ID3D11Device,
+    /// 這張顯示卡的 LUID（找同一顆卡上的硬體編碼器用）
+    luid: [u8; 8],
+    /// 擷取用的顯示卡名稱
+    gpu_name: String,
     ctx: ID3D11DeviceContext,
     dup: IDXGIOutputDuplication,
     stage: Option<ID3D11Texture2D>,
@@ -419,17 +465,44 @@ impl Dup {
         }
         let Some((adapter, out, od)) = pick else { return Err(windows::core::Error::from(DXGI_ERROR_NOT_FOUND)) };
         let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        // VIDEO_SUPPORT：GPU 轉色要用顯示卡的影像處理器
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
         let dev: ID3D11Device = dev.unwrap();
         let ctx = ctx.unwrap();
+        // 硬體編碼器會在別的執行緒用這個裝置
+        if let Ok(mt) = dev.cast::<ID3D11Multithread>() { let _ = mt.SetMultithreadProtected(true); }
+        let ad = adapter.GetDesc1()?;
+        let gpu_name = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').to_string();
+        let l = ad.AdapterLuid;
+        let mut luid = [0u8; 8];
+        luid[..4].copy_from_slice(&l.LowPart.to_le_bytes());
+        luid[4..].copy_from_slice(&l.HighPart.to_le_bytes());
         let out1: IDXGIOutput1 = out.cast()?;
         let dup = out1.DuplicateOutput(&dev)?;
         let d = dup.GetDesc();
         let r = od.DesktopCoordinates;
         let name = String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_string();
-        Ok(Dup { _dev: dev, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0,
+        Ok(Dup { _dev: dev, luid, gpu_name, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0,
                  ox: r.left, oy: r.top, name, extended: !(r.left == 0 && r.top == 0) })
+    }
+
+    /// GPU 路線：取一張新畫面，直接在顯示卡上複製到 dst；沒有新畫面回傳 false
+    unsafe fn grab_gpu(&mut self, timeout_ms: u32, dst: &ID3D11Texture2D) -> windows::core::Result<bool> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res: Option<IDXGIResource> = None;
+        if let Err(e) = self.dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
+            if e.code() == DXGI_ERROR_WAIT_TIMEOUT { return Ok(false); }
+            return Err(e);
+        }
+        let r = (|| {
+            if info.LastPresentTime == 0 { return Ok(false); }
+            let tex: ID3D11Texture2D = res.as_ref().unwrap().cast()?;
+            self.ctx.CopyResource(dst, &tex);
+            Ok(true)
+        })();
+        let _ = self.dup.ReleaseFrame();
+        r
     }
 
     /// 取一張新畫面複製到 buf；沒有新畫面回傳 false
