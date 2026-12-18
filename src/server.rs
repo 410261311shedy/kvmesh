@@ -57,6 +57,7 @@ struct Engine {
     vx: f64,
     vy: f64,
     held: HashSet<u16>,
+    move_stat: crate::fast::MoveStat,
     last_switch: Instant,
     udp: UdpSocket,
     seq: u32,
@@ -253,7 +254,7 @@ pub fn init(shared: Shared) -> Result<(), String> {
     crate::plat::no_inherit(&udp);
     let eng: E = Arc::new(Mutex::new(Engine {
         shared: shared.clone(), me, size: plat::screen_size(), clients: HashMap::new(), connecting: HashSet::new(),
-        active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), last_switch: Instant::now(), viewing: None, casting: None, remote_hidden: false,
+        active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), move_stat: crate::fast::MoveStat::new(), last_switch: Instant::now(), viewing: None, casting: None, remote_hidden: false,
         udp: udp.try_clone().unwrap(), seq: 0, enabled: false, streams: HashMap::new(),
     }));
     let _ = ENGINE.set(eng.clone());
@@ -385,6 +386,15 @@ fn connect(eng: E, name: String, ip: IpAddr) {
                 if e.active.as_deref() == Some(name2.as_str()) {
                     if let Some(c) = e.clients.get(&name2) { let (ox, oy) = (c.ox, c.oy); e.vx = (x - ox) as f64; e.vy = (y - oy) as f64; }
                 }
+            }
+            Ok(Msg::Screen { w, h, mons }) => {
+                let mut e = eng.lock().unwrap();
+                if let Some(c) = e.clients.get_mut(&name2) {
+                    c.w = w; c.h = h; c.mons = mons;
+                    e.shared.log(t!("{} 換了解析度：{}×{}，座標改用新的大小", name2, w, h));
+                }
+                e.vx = e.vx.min(w as f64 - 1.0).max(0.0);
+                e.vy = e.vy.min(h as f64 - 1.0).max(0.0);
             }
             Ok(Msg::CursorHidden { hidden }) => {
                 let mut e = eng.lock().unwrap();
@@ -564,7 +574,11 @@ impl Engine {
             let st = self.shared.lock();
             // 解析度上限照本機螢幕的實際像素（Retina 是點的 2 倍）
             let k = crate::plat::screen_scale();
-            crate::display::stream_args(&st.cfg, (self.size.0 as f64 * k) as i32, (self.size.1 as f64 * k) as i32)
+            let mut a = crate::display::stream_args(&st.cfg, (self.size.0 as f64 * k) as i32, (self.size.1 as f64 * k) as i32);
+            // 送的張數不要超過本機螢幕的更新率：多送的畫不出來，只會在排隊時被蓋掉、讓畫面忽快忽慢
+            let hz = crate::plat::refresh_hz();
+            if hz > 0 { if let Some(i) = a.iter().position(|v| v == "--fps") { if let Some(f) = a.get(i + 1).and_then(|v| v.parse::<u32>().ok()) { a[i + 1] = f.min(hz).to_string(); } } }
+            a
         };
         // 告訴對方本機螢幕大小，讓它切成一樣的比例（全螢幕不留黑邊）
         let mut args = args;
@@ -598,13 +612,19 @@ impl Engine {
         if self.active.is_some() {
             if open {
                 // 放開對方那邊按著的修飾鍵（叫出選單的 Ctrl+Alt）
-                if let Some(c) = self.active.as_ref().and_then(|a| self.clients.get(a)) {
-                    for vk in [0xA2u16, 0xA3, 0xA4, 0xA5, 0x11, 0x12] { let _ = c.tx.send(Msg::Key { vk, down: false }); }
-                }
+                self.release_remote_mods();
             }
             plat::set_remote(!open);
         }
         self.shared.repaint();
+    }
+
+    /// 快捷鍵按下時，組合裡的修飾鍵已經先送到對方（Mac 的 Option 對到 Windows 的 Win 鍵）。
+    /// 快捷鍵被本機吃掉後要把對方的修飾鍵全部放開，不然對方會以為 Win、Ctrl 一直按著
+    fn release_remote_mods(&self) {
+        if let Some(c) = self.active.as_ref().and_then(|a| self.clients.get(a)) {
+            for vk in [0xA0u16, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x10, 0x11, 0x12, 0x5B, 0x5C] { let _ = c.tx.send(Msg::Key { vk, down: false }); }
+        }
     }
 
     fn go_local(&mut self, x: i32, y: i32) {
@@ -738,6 +758,7 @@ impl Engine {
             }
             // 串流選單：Ctrl+Alt+S（M 已經是搶主控）（游標在取得畫面的電腦上時）
             if down && vk == 0x53 && ctrl && alt && !shift && !meta {
+                self.release_remote_mods();
                 let viewing = self.active.is_some() && self.active == self.viewing;
                 if viewing || crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) {
                     let open = !crate::display::PANEL.load(std::sync::atomic::Ordering::SeqCst);
@@ -762,12 +783,14 @@ impl Engine {
             }
             // 搶主控
             if down && hk.master.hit(vk, ctrl, alt, shift, meta) {
+                self.release_remote_mods();
                 if !self.enabled { self.become_master(); }
                 return true;
             }
             if !self.enabled { return false; }
             // 切換遊戲模式
             if down && hk.game.hit(vk, ctrl, alt, shift, meta) {
+                self.release_remote_mods();
                 let g = !self.game();
                 self.set_game(g);
                 return true;
@@ -805,6 +828,8 @@ impl Engine {
         match ev {
             Ev::Move { dx, dy, .. } => {
                 if dx == 0 && dy == 0 { return true; }
+                // 本機事件攔截收到移動的節奏：跟對方「滑鼠收到」比對，看間隔是本機來的還是網路造成的
+                if let Some(r) = self.move_stat.hit(0.0) { self.shared.log(format!("滑鼠送出：{r}")); }
                 let locked = self.viewing.as_ref() == Some(&cur);
                 // 遊戲模式，或取得畫面中對方的游標被遊戲藏起來（FPS）：送原始相對移動
                 if game || (locked && self.remote_hidden) {

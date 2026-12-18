@@ -41,6 +41,7 @@ pub fn start(shared: Shared) -> Result<(), String> {
             let ok = matches!(*SESSION.lock().unwrap(), Some((t, ip)) if t == token && ip == from.ip());
             if !ok { continue; }
             if fast::copies(&m) > 1 && dedup.seen(seq) { continue; }
+            if let Some(r) = MOVE_REPORT.lock().unwrap().take() { sh_perf.log(format!("滑鼠收到：{r}")); }
             // 效能統計：每秒更新一次
             let now = std::time::Instant::now();
             if !matches!(m, Msg::UPing { .. }) {
@@ -100,7 +101,13 @@ static CAST: Mutex<Option<crate::winsend::Sender>> = Mutex::new(None);
 pub static BTN_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LAST_INJ: Mutex<(i32, i32)> = Mutex::new((i32::MIN, i32::MIN));
 
+static MOVES: Mutex<fast::MoveStat> = Mutex::new(fast::MoveStat::new());
+/// 收到的滑鼠移動統計要寫進紀錄（apply 拿不到 shared）
+pub static MOVE_REPORT: Mutex<Option<String>> = Mutex::new(None);
+
 fn apply(i: &mut plat::Injector, m: Msg) {
+    let is_move = matches!(m, Msg::Pos { .. } | Msg::Rel { .. });
+    let t = std::time::Instant::now();
     match m {
         Msg::Pos { x, y } => { *LAST_INJ.lock().unwrap() = (x, y); i.mouse_to(x, y) }
         Msg::Rel { dx, dy } => i.mouse_rel(dx, dy),
@@ -108,6 +115,9 @@ fn apply(i: &mut plat::Injector, m: Msg) {
         Msg::Wheel { dx, dy } => i.wheel(dx, dy),
         Msg::Key { vk, down } => i.key(vk, down),
         _ => {}
+    }
+    if is_move {
+        if let Some(r) = MOVES.lock().unwrap().hit(t.elapsed().as_secs_f64() * 1000.0) { *MOVE_REPORT.lock().unwrap() = Some(r); }
     }
 }
 
@@ -195,11 +205,24 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
                     let (w3, g) = (wr.clone(), my_gen);
                     std::thread::spawn(move || {
                         let mut last = None;
+                        let mut size = plat::screen_size();
+                        let mut tick = 0u32;
                         while GEN.load(Ordering::SeqCst) == g && CAST.lock().unwrap().is_some() {
                             let h = crate::overlay_win::cursor_hidden();
                             if last != Some(h) {
                                 if send_msg(&mut w3.lock().unwrap(), &Msg::CursorHidden { hidden: h }).is_err() { break; }
+                                // 游標重新出現：遊戲期間主控送的是相對移動，它記的位置已經不準，告訴它實際位置
+                                if !h { let c = plat::cursor(); let _ = send_msg(&mut w3.lock().unwrap(), &Msg::Cursor { x: c.0, y: c.1 }); }
                                 last = Some(h);
+                            }
+                            // 每半秒看螢幕大小有沒有變
+                            tick += 1;
+                            if tick % 10 == 0 {
+                                let now = plat::screen_size();
+                                if now != size {
+                                    size = now;
+                                    if send_msg(&mut w3.lock().unwrap(), &Msg::Screen { w: now.0, h: now.1, mons: plat::monitors() }).is_err() { break; }
+                                }
                             }
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }

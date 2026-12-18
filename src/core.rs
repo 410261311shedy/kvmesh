@@ -284,6 +284,8 @@ pub enum Msg {
     CastStop,
     /// 被控端回報：游標被隱藏／鎖住了（FPS 遊戲），主控改送相對移動、不畫游標
     CursorHidden { hidden: bool },
+    /// 被控端螢幕大小變了（換解析度、遊戲切全螢幕）：主控要用新的大小換算座標
+    Screen { w: i32, h: i32, mons: Vec<[i32; 4]> },
     /// 被控端的浮動結束按鈕被點了：結束這次取得畫面
     ViewExit,
 }

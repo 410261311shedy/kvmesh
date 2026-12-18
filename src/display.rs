@@ -227,7 +227,7 @@ pub fn start_receiver(shared: Shared) {
                     let mut f = rx.frame.lock().unwrap();
                     f.push_back(Frame { w, h, px: std::mem::take(&mut px), id: frame, ts });
                     // 排太多就丟最舊的：寧可跳一張，也不要整體越來越慢
-                    let old = if f.len() > 4 { f.pop_front() } else { None };
+                    let old = if f.len() > 2 { f.pop_front() } else { None };
                     drop(f);
                     // 被蓋掉＝上一張還沒畫出來新的就到了；擠在一起到＝跟上一張解碼完相隔不到 8 ms
                     if old.is_some() { n_over += 1; }

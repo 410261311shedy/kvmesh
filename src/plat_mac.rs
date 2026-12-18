@@ -185,6 +185,18 @@ pub fn screen_size() -> (i32, i32) {
 }
 
 /// 主螢幕實際像素是點的幾倍（Retina 通常是 2）：串流解析度要照像素算，字才清楚
+/// 主螢幕更新率（Hz）；內建螢幕有時回報 0，就當 60
+pub fn refresh_hz() -> u32 {
+    extern "C" { fn CGDisplayModeGetRefreshRate(m: *mut std::ffi::c_void) -> f64; }
+    unsafe {
+        let m = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if m.is_null() { return 60; }
+        let hz = CGDisplayModeGetRefreshRate(m as _);
+        CGDisplayModeRelease(m);
+        if hz >= 30.0 { hz.round() as u32 } else { 60 }
+    }
+}
+
 pub fn screen_scale() -> f64 {
     unsafe {
         let d = CGMainDisplayID();

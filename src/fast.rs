@@ -77,3 +77,29 @@ pub fn now_us() -> u64 {
     static T0: OnceLock<std::time::Instant> = OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
+
+/// 滑鼠移動的節奏統計：每 5 秒回報一次「每秒幾次、最長間隔、處理平均耗時」
+pub struct MoveStat { n: u32, last: Option<std::time::Instant>, gap_max: f64, gaps_over_20: u32, work: f64, win: std::time::Instant }
+impl MoveStat {
+    pub const fn new() -> Self { MoveStat { n: 0, last: None, gap_max: 0.0, gaps_over_20: 0, work: 0.0, win: unsafe { std::mem::zeroed() } } }
+    /// 記一次移動（work_ms：處理這次花的時間）；到 5 秒就回傳一行報告
+    pub fn hit(&mut self, work_ms: f64) -> Option<String> {
+        let now = std::time::Instant::now();
+        if self.n == 0 && self.last.is_none() { self.win = now; }
+        if let Some(l) = self.last {
+            let g = now.duration_since(l).as_secs_f64() * 1000.0;
+            // 停手超過 0.3 秒不算（那是沒在動，不是卡頓）
+            if g < 300.0 { self.gap_max = self.gap_max.max(g); if g > 20.0 { self.gaps_over_20 += 1; } }
+        }
+        self.last = Some(now);
+        self.n += 1;
+        self.work += work_ms;
+        let el = now.duration_since(self.win).as_secs_f64();
+        if el >= 5.0 {
+            let r = format!("{:.0} 次/秒，最長間隔 {:.1} ms，超過 20 ms 的間隔 {} 次，處理平均 {:.2} ms", self.n as f64 / el, self.gap_max, self.gaps_over_20, self.work / self.n as f64);
+            *self = MoveStat { n: 0, last: self.last, gap_max: 0.0, gaps_over_20: 0, work: 0.0, win: now };
+            return Some(r);
+        }
+        None
+    }
+}
