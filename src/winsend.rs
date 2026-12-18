@@ -43,7 +43,7 @@ fn header(ty: u8, flags: u8, frame: u32, idx: u16, cnt: u16, ts: u64) -> [u8; 20
 }
 
 #[derive(Default)]
-struct Stat { frames: u32, bytes: usize, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32, cap: f64, conv: f64, enc: f64, send: f64, miss: u32, loops: u32 }
+struct Stat { frames: u32, bytes: usize, gap: f64, last: Option<Instant>, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32, cap: f64, conv: f64, enc: f64, send: f64, miss: u32, loops: u32 }
 
 pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option<Sender> {
     // 上限 120：實際送出的張數不會超過這台螢幕的更新率
@@ -358,6 +358,10 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             {
                 let mut s = stat.lock().unwrap();
                 s.frames += 1; s.bytes += len;
+                // 送出端每張之間最長隔多久（畫面靜止時本來就不送，靜止超過 0.5 秒不算）
+                let now = Instant::now();
+                if let Some(l) = s.last { let g = now.duration_since(l).as_secs_f64() * 1000.0; if g < 500.0 { s.gap = s.gap.max(g); } }
+                s.last = Some(now);
                 // 擷取時間只算有新畫面的那次（沒變化時是在等畫面，不算成本）
                 if fresh { s.cap += cap_ms; }
                 s.conv += conv_ms; s.enc += enc_ms;
@@ -373,8 +377,12 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 if e2e > 0.0 { base_lat = base_lat.min(e2e) * 0.98 + e2e.min(base_lat * 1.5) * 0.02; }
                 // 偶爾掉一張不是壅塞（隨機掉包靠 FEC 和關鍵畫格處理）；一秒內掉 2 張以上才降碼率
                 let congested = s.loss >= 2 || (e2e > 0.0 && e2e > base_lat * 2.0 + 80.0);
+                // 碼率上限也看解析度：每個像素 0.4 位元（720p60 約 22 Mbps、1080p60 約 50、4K30 約 100）。
+                // 再高畫質幾乎看不出差別，但每張變很大，光送出一張就要十幾毫秒、把網路塞滿（720p 開 120 Mbps 時實測送一張 15～21 ms）
+                let ceil = if ew > 0 { rate.min((ew as f64 * eh as f64 * fps.min(60.0) * 0.4).max(4e6)) } else { rate };
                 if congested { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
-                else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
+                else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(ceil); calm = 0; } }
+                cur_rate = cur_rate.min(ceil);
                 pace_rate.store(cur_rate as u64, Ordering::Relaxed);
                 // 編碼器以為每秒 fps 張，會把碼率平均分給每張；實際張數少（例如 4K 螢幕只有 30 Hz）時
                 // 每張分到的太少、整體只用到一小部分碼率。照實際張數放大給編碼器的碼率（畫面在動時才算）
@@ -393,7 +401,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 let line = format!("fps={} mbps={:.1} target={:.1} latency={:.0} rtt={:.0} loss={} res={}x{} cap={:.1} conv={:.1} enc={:.1} send={:.1} miss={} loops={} win={:.1} pin={:.1} wrap={:.1} wout={:.1} fly={}",
                     s.frames, s.bytes as f64 * 8.0 / 1e6, cur_rate / 1e6, e2e, s.rtt, s.loss, ew, eh, s.cap / n, s.conv / n, s.enc / n, s.send / n, s.miss, s.loops,
                     crate::mfenc::T_WAIT_IN.load(R) as f64 / 1000.0, crate::mfenc::T_PIN.load(R) as f64 / 1000.0, crate::mfenc::T_WRAP.load(R) as f64 / 1000.0, crate::mfenc::T_WAIT_OUT.load(R) as f64 / 1000.0, crate::mfenc::IN_FLIGHT.load(R));
-                *s = Stat { rtt: s.rtt, ..Default::default() };
+                if s.gap > 40.0 { sh.log(format!("投屏送出最長間隔 {:.0} ms", s.gap)); }
+                *s = Stat { rtt: s.rtt, last: s.last, ..Default::default() };
                 drop(s);
                 nstat += 1;
                 if nstat % 3 == 1 { sh.log(format!("投屏統計 {name}：{line}")); }

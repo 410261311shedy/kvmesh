@@ -157,6 +157,7 @@ pub fn start_receiver(shared: Shared) {
         let (mut n_full, mut n_wait, mut n_dec, mut n_broken, mut win5) = (0u32, 0u32, 0u32, 0u32, Instant::now());
         let (mut n_over, mut n_bunch, mut last_dec) = (0u32, 0u32, Instant::now());
         let mut n_fixed = 0u32;
+        let (mut last_full, mut gap_full) = (Instant::now(), 0f32);
         // 目前這一格已經收齊交出去了（後面晚到的同位封包、重複封包直接丟）
         let mut done = false;
         let mut parities: std::collections::HashMap<u16, Vec<u8>> = std::collections::HashMap::new();
@@ -203,6 +204,8 @@ pub fn start_receiver(shared: Shared) {
             parities.clear();
             done = true;
             n_full += 1;
+            // 收齊一張的間隔：跟送出端的間隔比，就知道停頓是不是網路造成的
+            { let now = Instant::now(); let g = now.duration_since(last_full).as_secs_f32() * 1000.0; if g < 500.0 { gap_full = gap_full.max(g); } last_full = now; }
             if need_key && !key {
                 n_wait += 1;
                 if last_req.elapsed() > Duration::from_millis(150) { let _ = sock.send_to(&header(3, 0, 0), from); last_req = Instant::now(); }
@@ -246,6 +249,8 @@ pub fn start_receiver(shared: Shared) {
                 #[cfg(target_os = "macos")]
                 { let (ms, lost) = crate::macaudio::stat(); if ms > 0.0 || lost > 0 { shared.log(format!("聲音：緩衝 {ms:.0} ms，累計掉包 {lost}")); } }
                 *rx.fixed.lock().unwrap() = (n_fixed, n_broken);
+                shared.log(format!("延伸螢幕接收最長間隔 {gap_full:.0} ms"));
+                gap_full = 0.0;
                 n_over = 0; n_bunch = 0;
                 n_fixed = 0; n_full = 0; n_wait = 0; n_dec = 0; n_broken = 0; win5 = Instant::now();
             }
