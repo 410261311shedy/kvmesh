@@ -147,6 +147,7 @@ pub fn view_now(name: &str) {
 
 /// 取得畫面時盯著串流視窗是否在前面：不在前面（滑到別的桌面、切程式）就把滑鼠鍵盤交回本機，
 /// 串流照常；回到串流視窗時再鎖回對方畫面。只要呼叫一次
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 static PANEL_WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
