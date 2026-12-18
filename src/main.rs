@@ -13,6 +13,8 @@ mod d3dview;
 mod winsend;
 #[cfg(windows)]
 mod mfenc;
+#[cfg(windows)]
+mod amfenc;
 mod fast;
 mod files;
 mod plat;
@@ -964,6 +966,25 @@ fn single_instance() {
 }
 
 fn main() {
+    // 測編碼效能：kvmesh.exe --bench-cast 秒數 [fps] —— 把畫面串流給自己（127.0.0.1），統計寫進 kvmesh.log。
+    // 不搶單一實例、不結束正在跑的 KVMesh。
+    #[cfg(windows)]
+    {
+        let a: Vec<String> = std::env::args().collect();
+        if let Some(i) = a.iter().position(|x| x == "--bench-cast") {
+            let secs: u64 = a.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(15);
+            let fps = a.get(i + 2).cloned().unwrap_or_else(|| "120".into());
+            plat::init();
+            let shared = Shared::new(load_config());
+            shared.log(format!("編碼測試開始：{secs} 秒、{fps} fps"));
+            let args: Vec<String> = ["--fps", &fps, "--mbps", "20", "--start", "10", "--maxpx", "2073600", "--idle", "200", "--nocursor"].iter().map(|v| v.to_string()).collect();
+            let s = winsend::start(&shared, "測試", std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), &args);
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            drop(s);
+            shared.log("編碼測試結束");
+            return;
+        }
+    }
     // 先禮貌地請舊版退出，再把還在的 KVMesh 強制結束，確保連接埠是空的
     // --preview：只開介面看樣子（不搶單一實例、不啟動共享），可加 --lang xx、--tab n
     let preview = std::env::args().any(|a| a == "--preview");

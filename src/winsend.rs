@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Dxgi::*;
 pub struct Sender { stop: Arc<AtomicBool> }
 
 /// 硬體編碼優先，開不起來才用 openh264
-enum Enc { Hw(crate::mfenc::MfEncoder), Sw(Encoder) }
+enum Enc { Hw(crate::mfenc::MfEncoder), Amf(crate::amfenc::AmfEncoder), Sw(Encoder) }
 
 impl Drop for Sender {
     fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
@@ -141,6 +141,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let mut gpu: Option<crate::mfenc::GpuConv> = None;
         // GPU 路線出過錯：這次串流之後都走 CPU，不要一直重試
         let mut no_cursor_gpu_failed = false;
+        // AMF 直接編碼失敗過：這次串流改用 Media Foundation
+        let mut amf_failed = false;
         while !st.load(Ordering::SeqCst) {
             let tick = Instant::now();
             stat.lock().unwrap().loops += 1;
@@ -194,22 +196,32 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 // 先試 GPU 路線：要求 (1) 不用把游標畫進畫面（Mac 自己畫）(2) 擷取那顆顯示卡上就有硬體編碼器 (3) 它能直接吃顯示卡紋理
                 let gpu_try = if no_cursor && !no_cursor_gpu_failed {
                     crate::mfenc::GpuConv::new(&d._dev, &d.ctx, w as u32, h as u32, ew as u32, eh as u32)
-                        .and_then(|c| crate::mfenc::MfEncoder::new_gpu(ew, eh, fps as u32, cur_rate as u32, &d._dev, d.luid).map(|e| (c, e)))
+                        .and_then(|c| {
+                            // AMD：先直接呼叫 AMF（編碼器裡能同時排好幾張、碼率即時生效）；不行再用 Media Foundation
+                            if d.vendor == 0x1002 && !amf_failed {
+                                match crate::amfenc::AmfEncoder::new(&d._dev, ew, eh, fps as u32, cur_rate as u32) {
+                                    Ok(e) => return Ok((c, Enc::Amf(e))),
+                                    Err(e) => { sh.log(format!("投屏：AMF 直接編碼無法使用（{}），改用 Media Foundation", e.message())); amf_failed = true; }
+                                }
+                            }
+                            crate::mfenc::MfEncoder::new_gpu(ew, eh, fps as u32, cur_rate as u32, &d._dev, d.luid).map(|e| (c, Enc::Hw(e)))
+                        })
                         .map_err(|e| e.message())
                 } else if no_cursor_gpu_failed { Err("GPU 路線剛才出錯".into()) } else { Err("要把游標畫進畫面，只能在 CPU 上畫".into()) };
                 let hw = match gpu_try {
                     Ok((c, e)) => {
-                        sh.log(format!("投屏：全程 GPU（{}：擷取、縮放、轉色、編碼都在同一顆顯示卡上）", e.name));
+                        let n = match &e { Enc::Hw(m) => m.name.clone(), Enc::Amf(a) => a.name.clone(), Enc::Sw(_) => String::new() };
+                        sh.log(format!("投屏：全程 GPU（{n}：擷取、縮放、轉色、編碼都在同一顆顯示卡上）"));
                         gpu = Some(c);
                         Ok(e)
                     }
                     Err(why) => {
                         sh.log(format!("投屏：改走 CPU 轉色（{why}）；擷取用的顯示卡：{}", d.gpu_name));
-                        crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32)
+                        crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32).map(Enc::Hw)
                     }
                 };
                 match hw {
-                    Ok(e) => { if gpu.is_none() { sh.log(format!("投屏：使用硬體編碼（{}）", e.name)); } enc = Some(Enc::Hw(e)); }
+                    Ok(e) => { if let (None, Enc::Hw(m)) = (&gpu, &e) { sh.log(format!("投屏：使用硬體編碼（{}）", m.name)); } enc = Some(e); }
                     Err(err) => {
                         sh.log(format!("投屏：硬體編碼無法使用（{err}），改用軟體編碼"));
                         match Encoder::with_api_config(OpenH264API::from_source(), cfg) {
@@ -281,6 +293,19 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                         }
                     }
                 }
+                Enc::Amf(e) => {
+                    if force { e.force_key(); }
+                    let r = match &tex { Some(t) => e.encode_tex(t), None => Err(windows::core::Error::new(windows::core::HRESULT(0x80004005u32 as i32), "AMF 只走 GPU 路線")) };
+                    match r {
+                        Ok(Some(v)) => v,
+                        Ok(None) => { stat.lock().unwrap().miss += 1; last_enc = Instant::now(); continue; }
+                        Err(err) => {
+                            sh.log(format!("投屏：AMF 編碼出錯（{err}），改用 Media Foundation"));
+                            amf_failed = true;
+                            enc = None; continue;
+                        }
+                    }
+                }
                 Enc::Sw(e) => {
                     if force { e.force_intra_frame(); }
                     let Ok(bs) = e.encode(&yuv) else { need_key.store(true, Ordering::SeqCst); continue };
@@ -315,6 +340,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 if congested { cur_rate = (cur_rate * 0.7).max(2e6); calm = 0; }
                 else { calm += 1; if calm >= 3 { cur_rate = (cur_rate * 1.1).min(rate); calm = 0; } }
                 pace_rate.store(cur_rate as u64, Ordering::Relaxed);
+                if let Some(Enc::Amf(e)) = &mut enc { e.set_rate(cur_rate as u32); enc_rate = cur_rate; }
                 if let Some(Enc::Hw(e)) = &enc {
                     // 有些硬體編碼器（NVIDIA）串流中改碼率不會生效：差距大就重建編碼器
                     let far = cur_rate / enc_rate > 2.0 || enc_rate / cur_rate > 2.0;
@@ -437,6 +463,8 @@ struct Dup {
     luid: [u8; 8],
     /// 擷取用的顯示卡名稱
     gpu_name: String,
+    /// 顯示卡廠商（0x1002＝AMD、0x10DE＝NVIDIA、0x8086＝Intel）
+    vendor: u32,
     ctx: ID3D11DeviceContext,
     dup: IDXGIOutputDuplication,
     stage: Option<ID3D11Texture2D>,
@@ -481,6 +509,7 @@ impl Dup {
         if let Ok(mt) = dev.cast::<ID3D11Multithread>() { let _ = mt.SetMultithreadProtected(true); }
         let ad = adapter.GetDesc1()?;
         let gpu_name = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').to_string();
+        let vendor = ad.VendorId;
         let l = ad.AdapterLuid;
         let mut luid = [0u8; 8];
         luid[..4].copy_from_slice(&l.LowPart.to_le_bytes());
@@ -490,7 +519,7 @@ impl Dup {
         let d = dup.GetDesc();
         let r = od.DesktopCoordinates;
         let name = String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_string();
-        Ok(Dup { _dev: dev, luid, gpu_name, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0,
+        Ok(Dup { _dev: dev, luid, gpu_name, vendor, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0,
                  ox: r.left, oy: r.top, name, extended: !(r.left == 0 && r.top == 0) })
     }
 

@@ -397,7 +397,8 @@ impl GpuConv {
             let mut inview = None;
             vdev.CreateVideoProcessorInputView(&src, &en, &ivd, Some(&mut inview))?;
             let mut pool = Vec::new();
-            for _ in 0..4 {
+            // 6 張輪流：AMF 編碼器裡最多同時排 3 張還沒編完的
+            for _ in 0..6 {
                 let t = tex(ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32)?;
                 let mut ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() };
                 ovd.Anonymous.Texture2D = D3D11_TEX2D_VPOV { MipSlice: 0 };
