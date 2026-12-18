@@ -6,7 +6,7 @@
 #![cfg(windows)]
 use crate::core::Shared;
 use crate::display::PORT;
-use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, RateControlMode, UsageType};
+use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, QpRange, RateControlMode, UsageType};
 use openh264::formats::{BgraSliceU8, YUVBuffer};
 use openh264::OpenH264API;
 use std::net::{IpAddr, UdpSocket};
@@ -44,8 +44,11 @@ struct Stat { frames: u32, bytes: usize, e2e_sum: f64, e2e_n: u32, rtt: f64, los
 
 pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option<Sender> {
     let fps = arg(args, "--fps", 60.0).clamp(5.0, 60.0);
-    let rate = arg(args, "--start", 6.0).max(1.0) * 1e6;
-    let max_px = arg(args, "--maxpx", 1600.0 * 900.0);
+    // 沒有自動調碼率，直接用該用途的最高碼率（區網內畫質優先）
+    let rate = arg(args, "--mbps", 20.0).max(2.0) * 1e6;
+    let mut max_px = arg(args, "--maxpx", 1600.0 * 900.0);
+    // 「自動」「畫質優先」（碼率 ≥ 20）至少保留 1080p 不縮：縮放是文字變糊的主因
+    if rate >= 20e6 { max_px = max_px.max(1920.0 * 1080.0); }
     let idle = Duration::from_millis(arg(args, "--idle", 200.0) as u64);
     let sock = match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.connect((ip, PORT)).map(|_| s)) {
         Ok(s) => s,
@@ -98,7 +101,14 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             let tick = Instant::now();
             if dup.is_none() {
                 match unsafe { Dup::new() } {
-                    Ok(d) => dup = Some(d),
+                    Ok(d) => {
+                        if d.extended {
+                            sh.log(t!("投屏：擷取第二個螢幕 {}（{}×{}，位置 {},{}）。視窗拖過去就會出現在對方畫面", d.name, d.w, d.h, d.ox, d.oy));
+                        } else {
+                            sh.log(t!("投屏：只有一個螢幕，鏡像主螢幕。要延伸螢幕請先安裝虛擬顯示器驅動（例如 Virtual Display Driver），再到 Windows 顯示設定選「延伸這些顯示器」"));
+                        }
+                        dup = Some(d)
+                    }
                     Err(e) => {
                         if !warned { sh.log(t!("延伸螢幕錯誤：{}", e)); warned = true; }
                         std::thread::sleep(Duration::from_millis(500));
@@ -124,6 +134,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                     .max_frame_rate(FrameRate::from_hz(fps as f32))
                     .skip_frames(false)
                     .intra_frame_period(IntraFramePeriod::from_num_frames((fps * 10.0) as u32))
+                    .qp(QpRange::new(10, 36)) // 不讓畫質掉到糊成一片：字要清楚
                     .num_threads(4);
                 match Encoder::with_api_config(OpenH264API::from_source(), cfg) {
                     Ok(e) => enc = Some(e),
@@ -141,7 +152,10 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
             if fresh || small.is_empty() {
                 downscale(&full, w, h, d.pitch, &mut small, ew, eh);
                 let (cx, cy) = crate::plat::cursor();
-                draw_cursor(&mut small, ew, eh, (cx as f64 * ew as f64 / w as f64) as i64, (cy as f64 * eh as f64 / h as f64) as i64);
+                let (rx, ry) = ((cx - d.ox) as f64, (cy - d.oy) as f64);
+                if rx >= 0.0 && ry >= 0.0 && rx < w as f64 && ry < h as f64 {
+                    draw_cursor(&mut small, ew, eh, (rx * ew as f64 / w as f64) as i64, (ry * eh as f64 / h as f64) as i64);
+                }
                 yuv.read_bgra8(BgraSliceU8::new(&small, (ew, eh)));
             }
             let e = enc.as_mut().unwrap();
@@ -193,16 +207,31 @@ fn send_frame(sock: &UdpSocket, data: &[u8], fno: u32, key: bool, ts: u64, rate:
     }
 }
 
-/// BGRA 縮小（最近鄰）
+/// BGRA 縮放：同尺寸直接複製；否則雙線性（最近鄰會讓文字破碎）
 fn downscale(src: &[u8], w: usize, h: usize, pitch: usize, dst: &mut [u8], dw: usize, dh: usize) {
     if src.len() < pitch * h { return; }
+    if dw == w && dh == h {
+        for y in 0..h { dst[y * w * 4..(y + 1) * w * 4].copy_from_slice(&src[y * pitch..y * pitch + w * 4]); }
+        return;
+    }
+    // 每個目的欄的來源位置與權重（8 位元定點）
+    let xs: Vec<(usize, usize, u32)> = (0..dw).map(|x| {
+        let f = ((x as f64 + 0.5) * w as f64 / dw as f64 - 0.5).max(0.0);
+        let x0 = (f as usize).min(w - 1);
+        (x0 * 4, (x0 + 1).min(w - 1) * 4, ((f - x0 as f64) * 256.0) as u32)
+    }).collect();
     for y in 0..dh {
-        let sy = y * h / dh;
-        let row = &src[sy * pitch..];
+        let f = ((y as f64 + 0.5) * h as f64 / dh as f64 - 0.5).max(0.0);
+        let y0 = (f as usize).min(h - 1);
+        let wy = ((f - y0 as f64) * 256.0) as u32;
+        let (r0, r1) = (&src[y0 * pitch..], &src[(y0 + 1).min(h - 1) * pitch..]);
         let out = &mut dst[y * dw * 4..(y + 1) * dw * 4];
-        for x in 0..dw {
-            let sx = (x * w / dw) * 4;
-            out[x * 4..x * 4 + 4].copy_from_slice(&row[sx..sx + 4]);
+        for (x, &(a, b, wx)) in xs.iter().enumerate() {
+            for c in 0..4 {
+                let top = r0[a + c] as u32 * (256 - wx) + r0[b + c] as u32 * wx;
+                let bot = r1[a + c] as u32 * (256 - wx) + r1[b + c] as u32 * wx;
+                out[x * 4 + c] = ((top * (256 - wy) + bot * wy) >> 16) as u8;
+            }
         }
     }
 }
@@ -230,20 +259,46 @@ struct Dup {
     w: usize,
     h: usize,
     pitch: usize,
+    /// 這個螢幕在桌面座標的左上角（游標換算用）
+    ox: i32,
+    oy: i32,
+    name: String,
+    /// 擷取的是第二個（延伸）螢幕
+    extended: bool,
 }
 
 impl Dup {
     unsafe fn new() -> windows::core::Result<Dup> {
+        // 找所有顯示卡上的所有螢幕：有第二個螢幕（實體或虛擬）就擷取它＝延伸；否則擷取主螢幕＝鏡像
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut pick: Option<(IDXGIAdapter1, IDXGIOutput, DXGI_OUTPUT_DESC)> = None;
+        let mut i = 0;
+        while let Ok(a) = factory.EnumAdapters1(i) {
+            i += 1;
+            let mut j = 0;
+            while let Ok(o) = a.EnumOutputs(j) {
+                j += 1;
+                let d = o.GetDesc()?;
+                if !d.AttachedToDesktop.as_bool() { continue; }
+                let primary = d.DesktopCoordinates.left == 0 && d.DesktopCoordinates.top == 0;
+                // 非主螢幕優先；同類取後找到的（虛擬螢幕通常是最後加的）
+                let better = match &pick { None => true, Some((_, _, p)) => !primary || (p.DesktopCoordinates.left == 0 && p.DesktopCoordinates.top == 0) };
+                if better { pick = Some((a.clone(), o, d)); }
+            }
+        }
+        let Some((adapter, out, od)) = pick else { return Err(windows::core::Error::from(DXGI_ERROR_NOT_FOUND)) };
         let (mut dev, mut ctx) = (None, None);
-        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11CreateDevice(&adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut ctx))?;
         let dev: ID3D11Device = dev.unwrap();
         let ctx = ctx.unwrap();
-        let adapter = dev.cast::<IDXGIDevice>()?.GetAdapter()?;
-        let out: IDXGIOutput1 = adapter.EnumOutputs(0)?.cast()?;
-        let dup = out.DuplicateOutput(&dev)?;
+        let out1: IDXGIOutput1 = out.cast()?;
+        let dup = out1.DuplicateOutput(&dev)?;
         let d = dup.GetDesc();
-        Ok(Dup { _dev: dev, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0 })
+        let r = od.DesktopCoordinates;
+        let name = String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_string();
+        Ok(Dup { _dev: dev, ctx, dup, stage: None, w: d.ModeDesc.Width as usize, h: d.ModeDesc.Height as usize, pitch: 0,
+                 ox: r.left, oy: r.top, name, extended: !(r.left == 0 && r.top == 0) })
     }
 
     /// 取一張新畫面複製到 buf；沒有新畫面回傳 false
