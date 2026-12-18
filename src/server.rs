@@ -114,6 +114,16 @@ pub fn leave_to_local(x: i32, y: i32) {
     }
 }
 
+/// 取得畫面中、游標在對方那邊時：游標在本機畫面上的位置（主控自己畫游標，不用等畫面傳回來）
+pub fn view_cursor() -> Option<(f32, f32)> {
+    let e = ENGINE.get()?.try_lock().ok()?;
+    let a = e.active.as_ref()?;
+    if crate::display::MENU.load(std::sync::atomic::Ordering::SeqCst) { return None; }
+    if !e.shared.lock().cfg.view_peers.contains(a) { return None; }
+    let c = e.clients.get(a)?;
+    Some(crate::display::to_local(e.vx, e.vy, c.w as f64, c.h as f64))
+}
+
 /// 串流選單改了設定：重新開始串流套用
 pub fn recast() {
     if let Some(e) = ENGINE.get() {
@@ -456,7 +466,7 @@ impl Engine {
         };
         // 告訴對方本機螢幕大小，讓它切成一樣的比例（全螢幕不留黑邊）
         let mut args = args;
-        args.extend(["--fit".into(), self.size.0.to_string(), self.size.1.to_string()]);
+        args.extend(["--fit".into(), self.size.0.to_string(), self.size.1.to_string(), "--nocursor".into()]);
         if let Some(o) = old.filter(|o| view.contains(o)) {
             crate::display::HOLD.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(c) = self.clients.get(&o) { let _ = c.tx.send(Msg::CastStop); }

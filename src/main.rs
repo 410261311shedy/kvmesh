@@ -219,6 +219,18 @@ impl App {
             self.disp_n = 0; self.disp_gap = 0.0; self.disp_win = now;
         }
         if let Some((id, ts)) = shown { rx.shown(id, ts); }
+        // 游標：主控端直接用自己知道的位置畫，沒有網路與編碼延遲
+        if let Some((x, y)) = server::view_cursor() {
+            let p = egui::pos2(x, y);
+            let s = 1.25;
+            let pts: Vec<egui::Pos2> = [(0.0, 0.0), (0.0, 17.0), (4.5, 13.0), (7.5, 19.5), (10.0, 18.5), (7.0, 12.0), (12.5, 12.0)]
+                .iter().map(|(dx, dy)| p + Vec2::new(dx * s, dy * s)).collect();
+            // 箭頭不是凸多邊形：分成箭頭（三角形）和尾巴（四邊形）兩塊填色，再描白邊
+            ui.painter().add(egui::Shape::convex_polygon(vec![pts[0], pts[1], pts[6]], Color32::BLACK, egui::Stroke::NONE));
+            ui.painter().add(egui::Shape::convex_polygon(vec![pts[2], pts[3], pts[4], pts[5]], Color32::BLACK, egui::Stroke::NONE));
+            ui.painter().add(egui::Shape::closed_line(pts, egui::Stroke::new(1.2, Color32::WHITE)));
+            ctx.request_repaint();
+        }
         self.stream_overlay(ui);
         true
     }

@@ -54,6 +54,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
     if rate >= 20e6 { max_px = max_px.max(1920.0 * 1080.0); }
     let idle = Duration::from_millis(arg(args, "--idle", 200.0) as u64);
     // 對方螢幕大小（取得畫面時才有）：鏡像主螢幕時把解析度切成對方的比例
+    // 主控端自己畫游標（取得畫面）：這邊不要再畫，免得出現兩個游標
+    let no_cursor = args.iter().any(|x| x == "--nocursor");
     let fit_to = args.iter().position(|x| x == "--fit").and_then(|i| Some((args.get(i + 1)?.parse::<f64>().ok()?, args.get(i + 2)?.parse::<f64>().ok()?)));
     let sock = match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.connect((ip, PORT)).map(|_| s)) {
         Ok(s) => s,
@@ -205,7 +207,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 downscale(&full, w, h, d.pitch, &mut small, ew, eh);
                 let (cx, cy) = crate::plat::cursor();
                 let (rx, ry) = ((cx - d.ox) as f64, (cy - d.oy) as f64);
-                if rx >= 0.0 && ry >= 0.0 && rx < w as f64 && ry < h as f64 {
+                if !no_cursor && rx >= 0.0 && ry >= 0.0 && rx < w as f64 && ry < h as f64 {
                     draw_cursor(&mut small, ew, eh, (rx * ew as f64 / w as f64) as i64, (ry * eh as f64 / h as f64) as i64);
                 }
                 match enc { Some(Enc::Hw(_)) => crate::mfenc::bgra_to_nv12(&small, ew, eh, &mut nv12), _ => yuv.read_bgra8(BgraSliceU8::new(&small, (ew, eh))) }

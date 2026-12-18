@@ -307,6 +307,22 @@ extern "C" {
     fn objc_msgSend();
 }
 
+/// 關掉 App Nap：視窗不在最前面時 macOS 會把重繪降速，串流畫面只剩十幾 fps、輸入也變慢
+pub fn no_app_nap() {
+    unsafe {
+        let send_id: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_str: extern "C" fn(Ref, Ref, *const i8) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_act: extern "C" fn(Ref, Ref, u64, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let send_ret: extern "C" fn(Ref, Ref) -> Ref = std::mem::transmute(objc_msgSend as *const ());
+        let info = send_id(objc_getClass(c"NSProcessInfo".as_ptr()), sel_registerName(c"processInfo".as_ptr()));
+        let reason = send_str(objc_getClass(c"NSString".as_ptr()), sel_registerName(c"stringWithUTF8String:".as_ptr()), c"KVMesh realtime input and streaming".as_ptr());
+        // NSActivityUserInitiated | NSActivityLatencyCritical
+        let tok = send_act(info, sel_registerName(c"beginActivityWithOptions:reason:".as_ptr()), 0x00FF_FFFF | 0xFF_0000_0000, reason);
+        // 一直留著（retain），整個程式執行期間都有效
+        send_ret(tok, sel_registerName(c"retain".as_ptr()));
+    }
+}
+
 /// 剪貼簿變更序號（直接呼叫 NSPasteboard，夠快可以每 250ms 輪詢）
 pub fn clip_seq() -> u64 {
     unsafe {
@@ -373,6 +389,7 @@ pub fn kill_other_instances() -> usize {
 }
 
 pub fn init() {
+    no_app_nap();
     unsafe {
         // 拉回游標後不要有 0.25 秒的輸入凍結
         CGSetLocalEventsSuppressionInterval(0.0);
