@@ -333,6 +333,13 @@ impl App {
                                 for f in [0u32, 120, 60, 30, 15] { changed |= ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)).changed(); }
                             });
                         });
+                        ui.horizontal(|ui| {
+                            ui.label(t!("碼率"));
+                            let ml = |m: u32| if m == 0 { t!("依用途自動").to_string() } else { format!("{m} Mbps") };
+                            egui::ComboBox::from_id_salt("m_mbps").selected_text(ml(self.cfg.disp_mbps)).show_ui(ui, |ui| {
+                                for m in MBPS { changed |= ui.selectable_value(&mut self.cfg.disp_mbps, m, ml(m)).changed(); }
+                            });
+                        });
                         hint(ui, t!("改了立刻套用，畫面會重新連一下"));
                     }
                     ui.add_space(8.0);
@@ -707,7 +714,7 @@ impl App {
         section(ui, t!("用途"));
         let presets = [
             (t!("自動"), t!("依網路自動調整，適合大多數情況")),
-            (t!("流暢優先"), t!("解析度降到 720p，網路差也順；適合打字、一般操作")),
+            (t!("流暢優先"), t!("解析度 900p，網路差也順；適合打字、一般操作")),
             (t!("畫質優先"), t!("原生解析度、高碼率；適合同一個區網、看設計稿或影片")),
             (t!("靜態畫面"), t!("放歌、看文件、儀表板：字清楚、低幀率，畫面不動時幾乎不佔頻寬")),
         ];
@@ -730,6 +737,12 @@ impl App {
             let fl = |f: u32| if f == 0 { t!("依用途自動").to_string() } else { format!("{f} fps") };
             egui::ComboBox::from_id_salt("dfps").selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
                 for f in [0u32, 120, 60, 30, 15, 5] { ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)); }
+            });
+            ui.end_row();
+            ui.label(t!("碼率"));
+            let ml = |m: u32| if m == 0 { t!("依用途自動").to_string() } else { format!("{m} Mbps") };
+            egui::ComboBox::from_id_salt("dmbps").selected_text(ml(self.cfg.disp_mbps)).show_ui(ui, |ui| {
+                for m in MBPS { ui.selectable_value(&mut self.cfg.disp_mbps, m, ml(m)); }
             });
             ui.end_row();
         });
@@ -971,6 +984,9 @@ fn single_instance() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
+
+/// 碼率選項（Mbps）；0＝依用途自動
+const MBPS: [u32; 8] = [0, 5, 10, 20, 30, 50, 80, 120];
 
 fn main() {
     // 測編碼效能：kvmesh.exe --bench-cast 秒數 [fps] —— 把畫面串流給自己（127.0.0.1），統計寫進 kvmesh.log。

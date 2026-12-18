@@ -105,6 +105,8 @@ pub struct Config {
     pub disp_res: u8,
     /// 幀率上限：0＝依畫質
     pub disp_fps: u32,
+    /// 碼率（Mbps）：0＝依用途自動；其他＝固定從這個碼率開始（網路塞住時仍會暫時降）
+    pub disp_mbps: u32,
     /// 介面語言：空字串＝跟隨系統；zh、en、ja、ko、es
     pub lang: String,
     /// 自訂快捷鍵
@@ -192,6 +194,7 @@ impl Default for Config {
             disp_preset: 0,
             disp_res: 0,
             disp_fps: 0,
+            disp_mbps: 0,
             lang: String::new(),
             hotkeys: Hotkeys::default(),
         }

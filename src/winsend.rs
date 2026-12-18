@@ -54,6 +54,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
     // 「自動」「畫質優先」（碼率 ≥ 20）至少保留 1080p 不縮：縮放是文字變糊的主因
     if rate >= 20e6 { max_px = max_px.max(1920.0 * 1080.0); }
     let idle = Duration::from_millis(arg(args, "--idle", 200.0) as u64);
+    // 起始碼率（手動指定碼率時就是它）
+    let start_rate = (arg(args, "--start", rate / 2e6) * 1e6).clamp(2e6, rate);
     // 對方螢幕大小（取得畫面時才有）：鏡像主螢幕時把解析度切成對方的比例
     // 主控端自己畫游標（取得畫面）：這邊不要再畫，免得出現兩個游標
     let no_cursor = args.iter().any(|x| x == "--nocursor");
@@ -132,7 +134,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         let mut fit: Option<Fit> = None;
         let mut fit_tried = false;
         // 從用途的起始碼率開始，依網路升降
-        let (mut cur_rate, mut calm) = ((rate * 0.5).max(4e6), 0u32);
+        let (mut cur_rate, mut calm) = (start_rate, 0u32);
         // 目前硬體編碼器建立時用的碼率
         let mut enc_rate = cur_rate;
         let mut base_lat = f64::MAX;

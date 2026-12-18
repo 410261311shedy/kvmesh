@@ -292,11 +292,13 @@ pub fn stream_args(cfg: &crate::core::Config, w: i32, h: i32) -> Vec<String> {
     let native = (w as i64 * h as i64).max(1) as u64;
     // (幀率, 起始碼率, 最高碼率, 自動解析度像素數, 靜止重送 ms)
     let (fps, start, max, auto_px, idle) = match cfg.disp_preset {
-        1 => (120, 5, 15, 1280 * 720, 200),         // 流暢優先：解析度低一點，網路差也順
-        2 => (120, 10, 50, native, 200),             // 畫質優先：原生解析度、高碼率
-        3 => (15, 3, 6, native, 1000),               // 靜態畫面：原生解析度、低幀率、省流量
-        _ => (120, 6, 25, 1600 * 900, 200),          // 自動：依網路升降（120 張：送出端螢幕更新率不到就照它的）
+        1 => (120, 8, 20, 1600 * 900, 200),         // 流暢優先：900p，網路差也順
+        2 => (120, 30, 80, native, 200),             // 畫質優先：原生解析度、高碼率
+        3 => (15, 3, 8, native, 1000),               // 靜態畫面：原生解析度、低幀率、省流量
+        _ => (120, 15, 40, 1920 * 1080, 200),        // 自動：1080p，碼率依網路升降（120 張：送出端螢幕更新率不到就照它的）
     };
+    // 手動指定碼率：從這個碼率開始，最高也是它
+    let (start, max) = if cfg.disp_mbps > 0 { (cfg.disp_mbps, cfg.disp_mbps) } else { (start, max) };
     let px = match cfg.disp_res { 1 => native, 2 => 1920 * 1080, 3 => 1600 * 900, 4 => 1280 * 720, _ => auto_px }.min(native);
     let fps = if cfg.disp_fps == 0 { fps } else { cfg.disp_fps.clamp(5, 120) };
     vec!["--fps".into(), fps.to_string(), "--start".into(), start.to_string(), "--mbps".into(), max.to_string(),
