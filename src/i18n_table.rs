@@ -64,6 +64,8 @@ pub static TABLE: &[(&str, [&str; 4])] = &[
     ("解析度 900p，網路差也順；適合打字、一般操作", ["900p so it stays smooth on a poor network. Good for typing and everyday use", "900pで、回線が悪くてもなめらか。文字入力や普段の操作に", "900p로 네트워크가 나빠도 부드럽게. 타이핑과 일반 작업에 적합", "900p para ir fluido con mala red. Ideal para escribir y uso diario"]),
     ("碼率", ["Bitrate", "ビットレート", "비트레이트", "Tasa de bits"]),
     ("聲音", ["Audio", "音声", "오디오", "Audio"]),
+    ("穿越鍵", ["Cross key", "移動キー", "이동 키", "Tecla de cruce"]),
+    ("遊戲模式時滑鼠鎖在那台的畫面裡；按住穿越鍵、把滑鼠往某一邊推，才會換到那一邊的電腦。穿越鍵不會送到遊戲。", ["In game mode the mouse stays on that screen. Hold the cross key and push the mouse toward an edge to move to the computer on that side. The cross key is not sent to the game.", "ゲームモードではマウスはその画面内に固定されます。移動キーを押しながら端へ動かすと隣のPCに移ります。移動キーはゲームに送られません。", "게임 모드에서는 마우스가 그 화면에 고정됩니다. 이동 키를 누른 채 가장자리로 밀면 그쪽 컴퓨터로 넘어갑니다. 이동 키는 게임에 전달되지 않습니다.", "En modo juego el ratón queda en esa pantalla. Mantén la tecla de cruce y empuja hacia un borde para pasar al equipo de ese lado. La tecla no se envía al juego."]),
     ("遊戲電腦（取得畫面時自動鎖定）", ["Game PC (locks when viewing its screen)", "ゲームPC（画面取得時に自動ロック）", "게임 PC (화면 가져올 때 자동 잠금)", "PC de juego (se bloquea al ver su pantalla)"]),
     ("遊戲模式：開", ["Game mode: on", "ゲームモード：オン", "게임 모드: 켜짐", "Modo juego: sí"]),
     ("設為遊戲電腦", ["Game PC", "ゲームPCにする", "게임 PC로 지정", "PC de juego"]),

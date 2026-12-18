@@ -91,6 +91,9 @@ pub struct Config {
     pub overlay_on: bool,
     /// 0 左上 1 右上 2 左下 3 右下
     pub overlay_pos: u8,
+    /// 遊戲模式時，按住這個修飾鍵把滑鼠推向邊緣才會換到相鄰的電腦：0 Command／Win、1 Option／Alt、2 Control、3 Shift
+    #[serde(default)]
+    pub cross_mod: u8,
     /// 關閉視窗時縮到托盤
     pub tray: bool,
     /// 開啟時不顯示視窗
@@ -126,6 +129,10 @@ pub struct Hotkey { pub ctrl: bool, pub alt: bool, pub shift: bool, pub meta: bo
 
 impl Hotkey {
     pub const fn ctrl_alt(vk: u16) -> Self { Hotkey { ctrl: true, alt: true, shift: false, meta: false, vk } }
+    /// 遊戲模式開關：Mac 用 Command + G；Windows 的 Win + G 是系統的 Xbox Game Bar，維持 Ctrl + Alt + G
+    pub const fn game_default() -> Self {
+        if cfg!(target_os = "macos") { Hotkey { ctrl: false, alt: false, shift: false, meta: true, vk: 0x47 } } else { Hotkey::ctrl_alt(0x47) }
+    }
     /// 這次按鍵是否符合（修飾鍵要完全一樣，避免 Ctrl+Alt+Shift+Q 也觸發）
     pub fn hit(&self, vk: u16, ctrl: bool, alt: bool, shift: bool, meta: bool) -> bool {
         self.vk != 0 && self.vk == vk && self.ctrl == ctrl && self.alt == alt && self.shift == shift && self.meta == meta
@@ -165,7 +172,7 @@ pub fn vk_name(vk: u16) -> String {
 pub struct Hotkeys { pub home: Hotkey, pub master: Hotkey, pub game: Hotkey }
 
 impl Default for Hotkeys {
-    fn default() -> Self { Hotkeys { home: Hotkey::ctrl_alt(0x51), master: Hotkey::ctrl_alt(0x4D), game: Hotkey::ctrl_alt(0x47) } }
+    fn default() -> Self { Hotkeys { home: Hotkey::ctrl_alt(0x51), master: Hotkey::ctrl_alt(0x4D), game: Hotkey::game_default() } }
 }
 
 impl Hotkeys {
@@ -193,6 +200,7 @@ impl Default for Config {
             game_peers: vec![],
             overlay_on: true,
             overlay_pos: 1,
+            cross_mod: 0,
             tray: true,
             start_hidden: false,
             display_peers: vec![],
@@ -241,6 +249,8 @@ pub fn load_config() -> Config {
     // 延伸螢幕和遊戲電腦不能同時成立：延伸螢幕優先
     let d = c.display_peers.clone();
     c.game_peers.retain(|g| !d.contains(g));
+    // 舊版預設的遊戲快捷鍵（Control + Option + G）在 Mac 上換成新預設 Command + G
+    if cfg!(target_os = "macos") && c.hotkeys.game == Hotkey::ctrl_alt(0x47) { c.hotkeys.game = Hotkey::game_default(); }
     c
 }
 pub fn save_config(c: &Config) {

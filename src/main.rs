@@ -939,6 +939,13 @@ impl App {
             });
             hint(ui, &t!("游標鎖在一台電腦，送原始相對移動、走最快的通道，FPS 遊戲可用。快捷鍵 {}", hk_game));
         });
+        section(ui, t!("穿越鍵"));
+        ui.horizontal(|ui| {
+            let names = if cfg!(target_os = "macos") { ["Command", "Option", "Control", "Shift"] } else { ["Win", "Alt", "Ctrl", "Shift"] };
+            egui::ComboBox::from_id_salt("crossmod").selected_text(names[self.cfg.cross_mod.min(3) as usize])
+                .show_ui(ui, |ui| { for (i, n) in names.iter().enumerate() { ui.selectable_value(&mut self.cfg.cross_mod, i as u8, *n); } });
+        });
+        hint(ui, t!("遊戲模式時滑鼠鎖在那台的畫面裡；按住穿越鍵、把滑鼠往某一邊推，才會換到那一邊的電腦。穿越鍵不會送到遊戲。"));
         section(ui, t!("遊戲電腦（取得畫面時自動鎖定）"));
         let names: Vec<String> = { let st = self.shared.lock(); let mut v: Vec<_> = st.peers.keys().filter(|n| **n != st.cfg.name).cloned().collect(); v.sort(); v };
         if names.is_empty() { hint(ui, t!("還沒有找到其他電腦")); }

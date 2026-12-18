@@ -58,6 +58,8 @@ struct Engine {
     vy: f64,
     held: HashSet<u16>,
     move_stat: crate::fast::MoveStat,
+    /// 遊戲模式按住穿越鍵時累積的推力（往哪個邊推了多遠）
+    push: (f64, f64),
     last_switch: Instant,
     udp: UdpSocket,
     seq: u32,
@@ -254,7 +256,7 @@ pub fn init(shared: Shared) -> Result<(), String> {
     crate::plat::no_inherit(&udp);
     let eng: E = Arc::new(Mutex::new(Engine {
         shared: shared.clone(), me, size: plat::screen_size(), clients: HashMap::new(), connecting: HashSet::new(),
-        active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), move_stat: crate::fast::MoveStat::new(), last_switch: Instant::now(), viewing: None, casting: None, remote_hidden: false,
+        active: None, vx: 0.0, vy: 0.0, held: HashSet::new(), move_stat: crate::fast::MoveStat::new(), push: (0.0, 0.0), last_switch: Instant::now(), viewing: None, casting: None, remote_hidden: false,
         udp: udp.try_clone().unwrap(), seq: 0, enabled: false, streams: HashMap::new(),
     }));
     let _ = ENGINE.set(eng.clone());
@@ -836,7 +838,30 @@ impl Engine {
                 // 本機事件攔截收到移動的節奏：跟對方「滑鼠收到」比對，看間隔是本機來的還是網路造成的
                 if let Some(r) = self.move_stat.hit(0.0) { self.shared.log(format!("滑鼠送出：{r}")); }
                 let locked = self.viewing.as_ref() == Some(&cur);
-                // 遊戲模式，或取得畫面中對方的游標被遊戲藏起來（FPS）：送原始相對移動
+                // 遊戲模式：滑鼠鎖在這台。按住穿越鍵、把滑鼠往某一邊推一段距離，才換到那一邊相鄰的電腦
+                // （推的這段不送給遊戲，視角不會亂轉）。取得畫面中不穿越（用靈動島或快捷鍵回本機）
+                if game && !locked {
+                    let cm = self.shared.lock().cfg.cross_mod;
+                    let keys: &[u16] = match cm { 1 => &[0xA4, 0xA5, 0x12], 2 => &[0xA2, 0xA3, 0x11], 3 => &[0xA0, 0xA1, 0x10], _ => &[0x5B, 0x5C] };
+                    if keys.iter().any(|k| self.held.contains(k)) {
+                        self.push.0 += dx as f64;
+                        self.push.1 += dy as f64;
+                        const FAR: f64 = 300.0;
+                        let d = if self.push.0 <= -FAR { Some((-1, 0)) } else if self.push.0 >= FAR { Some((1, 0)) }
+                            else if self.push.1 <= -FAR { Some((0, -1)) } else if self.push.1 >= FAR { Some((0, 1)) } else { None };
+                        if let Some(d) = d {
+                            self.push = (0.0, 0.0);
+                            if let Some(n) = self.neighbor(&cur, d) {
+                                self.set_game(false);
+                                self.release_remote_mods();
+                                self.switch(n, d, 0.5);
+                            }
+                        }
+                        return true;
+                    }
+                    self.push = (0.0, 0.0);
+                }
+                // 遊戲模式，或對方的游標被遊戲藏起來（FPS）：送原始相對移動
                 if game || self.remote_hidden {
                     plat::set_game_accel(true);
                     self.fast(&cur, Msg::Rel { dx, dy });
@@ -879,6 +904,12 @@ impl Engine {
             Ev::Btn { b, down } => self.fast(&cur, Msg::Btn { b, down }),
             Ev::Wheel { dx, dy } => self.fast(&cur, Msg::Wheel { dx, dy }),
             Ev::Key { vk, down } => {
+                // 遊戲模式：穿越鍵只給 KVMesh 用，不送到遊戲（不然按著它會在遊戲裡變成蹲下之類的動作）
+                if game && self.viewing.as_ref() != Some(&cur) {
+                    let cm = self.shared.lock().cfg.cross_mod;
+                    let keys: &[u16] = match cm { 1 => &[0xA4, 0xA5, 0x12], 2 => &[0xA2, 0xA3, 0x11], 3 => &[0xA0, 0xA1, 0x10], _ => &[0x5B, 0x5C] };
+                    if keys.contains(&vk) { return true; }
+                }
                 let vk = {
                     let st = self.shared.lock();
                     match (this_os(), cos.as_str()) {
