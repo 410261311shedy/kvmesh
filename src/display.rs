@@ -65,6 +65,8 @@ pub fn last_frame_age() -> Option<Duration> {
 }
 /// 解碼完到畫出來平均等多久（微秒，平滑過）：靈動島顯示用
 pub static SHOW_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 解碼方式（見 Config::disp_dec）；改了接收端會在下一張重建解碼器
+pub static DEC_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub static HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 前向錯誤更正（Reed-Solomon，見 fec.rs）：一張畫格的封包每 fec::GROUP 個一組，每組配幾個同位封包（type 7，idx = 組號<<8 | 第幾個）。
 /// 某組缺的資料封包數 ≤ 收到的同位封包數：補回來
@@ -156,6 +158,8 @@ pub fn start_receiver(shared: Shared) {
         crate::plat::boost_thread();
         #[cfg(windows)]
         let viewer = crate::d3dview::start(rx.clone(), shared.clone());
+        DEC_MODE.store(shared.lock().cfg.disp_dec, std::sync::atomic::Ordering::SeqCst);
+        let mut dec_mode = DEC_MODE.load(std::sync::atomic::Ordering::SeqCst);
         let Some(mut dec) = Dec::new(&shared) else { return };
         let mut buf = vec![0u8; 8192];
         // 正在組的畫格：片段
@@ -176,6 +180,11 @@ pub fn start_receiver(shared: Shared) {
         let mut parities: std::collections::HashMap<u16, Vec<u8>> = std::collections::HashMap::new();
         let mut px: Vec<eframe::egui::Color32> = Vec::new();
         loop {
+            // 換了解碼方式：重建解碼器，從下一張關鍵畫格開始
+            if DEC_MODE.load(std::sync::atomic::Ordering::SeqCst) != dec_mode {
+                dec_mode = DEC_MODE.load(std::sync::atomic::Ordering::SeqCst);
+                if let Some(d) = Dec::new(&shared) { dec = d; need_key = true; }
+            }
             let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
             if n < 20 || &buf[..2] != b"KV" { continue; }
             *rx.from.lock().unwrap() = Some(from);
@@ -294,9 +303,10 @@ impl Dec {
             Err(e) => shared.log(t!("Windows 內建解碼器無法使用（{}），改用軟體解碼", e)),
         }
         #[cfg(target_os = "macos")]
-        if std::env::var_os("KVMESH_SWDEC").is_none() {
-            shared.log(t!("延伸螢幕：使用 Mac 硬體解碼（VideoToolbox）"));
-            return Some(Dec::Vt(crate::macvt::VtDecoder::new(), 0));
+        match DEC_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+            2 => shared.log(t!("延伸螢幕：使用軟體解碼")),
+            1 => { shared.log(t!("延伸螢幕：使用 Mac 硬體解碼＋顯示卡轉色（實驗）")); return Some(Dec::Vt(crate::macvt::VtDecoder::new(), 0)); }
+            _ => { shared.log(t!("延伸螢幕：使用 Mac 硬體解碼（VideoToolbox）")); return Some(Dec::Vt(crate::macvt::VtDecoder::new_rgb(), 0)); }
         }
         match openh264::decoder::Decoder::new() {
             Ok(d) => Some(Dec::Oh(d)),
@@ -327,7 +337,7 @@ impl Dec {
                 Err(_) => {
                     *fails += 1;
                     // 第 5 次：整個重建硬體解碼器，從下一張關鍵畫格重新開始
-                    if *fails == 5 { *d = crate::macvt::VtDecoder::new(); }
+                    if *fails == 5 { *d = if d.is_nv12() { crate::macvt::VtDecoder::new() } else { crate::macvt::VtDecoder::new_rgb() }; }
                     // 硬體解碼一直失敗：換回軟體解碼（下一張關鍵畫格開始）
                     if *fails >= 40 { if let Ok(o) = openh264::decoder::Decoder::new() { *self = Dec::Oh(o); } }
                     return Err(());
@@ -379,6 +389,7 @@ pub fn stream_args(cfg: &crate::core::Config, w: i32, h: i32) -> Vec<String> {
         1 => (120, 8, 20, 1600 * 900, 200),         // 流暢優先：900p，網路差也順
         2 => (120, 30, 80, native, 200),             // 畫質優先：原生解析度、高碼率
         3 => (15, 3, 8, native, 1000),               // 靜態畫面：原生解析度、低幀率、省流量
+        4 => (120, 20, 30, 1920 * 1080, 200),        // 遊戲：1080p、碼率穩定在 20～30，不會一張太大塞住網路
         _ => (120, 15, 40, 1920 * 1080, 200),        // 自動：1080p，碼率依網路升降（120 張：送出端螢幕更新率不到就照它的）
     };
     // 手動指定碼率：從這個碼率開始，最高也是它
@@ -386,7 +397,7 @@ pub fn stream_args(cfg: &crate::core::Config, w: i32, h: i32) -> Vec<String> {
     let px = match cfg.disp_res { 1 => native, 2 => 1920 * 1080, 3 => 1600 * 900, 4 => 1280 * 720, _ => auto_px }.min(native);
     let fps = if cfg.disp_fps == 0 { fps } else { cfg.disp_fps.clamp(5, 120) };
     vec!["--fps".into(), fps.to_string(), "--start".into(), start.to_string(), "--mbps".into(), max.to_string(),
-         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string(), "--audio".into(), cfg.disp_audio.to_string()]
+         "--maxpx".into(), px.to_string(), "--idle".into(), idle.to_string(), "--audio".into(), cfg.disp_audio.to_string(), "--enc".into(), cfg.disp_enc.to_string()]
 }
 
 /// 把串流統計轉成好讀的一句話

@@ -116,6 +116,12 @@ pub struct Config {
     /// 取得畫面時的聲音：0＝只在這台播、對方喇叭靜音；1＝兩邊都響；2＝不傳聲音
     #[serde(default)]
     pub disp_audio: u8,
+    /// 解碼方式（Mac）：0＝硬體（解碼器轉成 RGB）；1＝硬體＋顯示卡轉色（實驗）；2＝軟體
+    #[serde(default)]
+    pub disp_dec: u8,
+    /// 編碼方式（送出端）：0＝自動（顯示卡直接編碼）；1＝Media Foundation；2＝軟體
+    #[serde(default)]
+    pub disp_enc: u8,
     /// 靈動島收合時顯示哪些數字（位元：1 張數、2 碼率、4 延遲、8 網路來回、16 解析度、32 解碼時間、64 掉包）
     #[serde(default = "default_hud")]
     pub disp_hud: u32,
@@ -214,6 +220,8 @@ impl Default for Config {
             disp_fps: 0,
             disp_mbps: 0,
             disp_audio: 0,
+            disp_dec: 0,
+            disp_enc: 0,
             disp_hud: 1,
             lang: String::new(),
             hotkeys: Hotkeys::default(),

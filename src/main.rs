@@ -454,9 +454,14 @@ impl App {
                 if is_master {
                     cui.add_space(10.0);
                     cui.horizontal_wrapped(|ui| {
-                        for (i, n) in [t!("自動"), t!("流暢優先"), t!("畫質優先"), t!("靜態畫面")].iter().enumerate() {
-                            let b = egui::Button::selectable(self.cfg.disp_preset == i as u8, egui::RichText::new(*n).size(13.0)).corner_radius(12.0).min_size(Vec2::new(78.0, 26.0));
-                            if ui.add(b).clicked() && self.cfg.disp_preset != i as u8 { self.cfg.disp_preset = i as u8; changed = true; }
+                        for (i, n) in [t!("自動"), t!("遊戲"), t!("流暢優先"), t!("畫質優先"), t!("靜態畫面")].iter().enumerate() {
+                            let i = PRESET_ORDER[i];
+                            let b = egui::Button::selectable(self.cfg.disp_preset == i, egui::RichText::new(*n).size(13.0)).corner_radius(12.0).min_size(Vec2::new(66.0, 26.0));
+                            if ui.add(b).clicked() && self.cfg.disp_preset != i {
+                                // 「遊戲」就是遊戲模式：選它就開，換成別的就關
+                                if i == 4 { server::set_game_from_ui(true); } else if self.cfg.disp_preset == 4 { server::set_game_from_ui(false); }
+                                self.cfg.disp_preset = i; changed = true;
+                            }
                         }
                     });
                     cui.add_space(8.0);
@@ -483,6 +488,16 @@ impl App {
                         ui.label(t!("聲音"));
                         egui::ComboBox::from_id_salt("i_audio").width(150.0).selected_text(audio_label(self.cfg.disp_audio)).show_ui(ui, |ui| {
                             for v in [0u8, 1, 2] { changed |= ui.selectable_value(&mut self.cfg.disp_audio, v, audio_label(v)).changed(); }
+                        });
+                        ui.end_row();
+                        ui.label(t!("編碼"));
+                        egui::ComboBox::from_id_salt("i_enc").width(150.0).selected_text(enc_label(self.cfg.disp_enc)).show_ui(ui, |ui| {
+                            for v in [0u8, 1, 2] { changed |= ui.selectable_value(&mut self.cfg.disp_enc, v, enc_label(v)).changed(); }
+                        });
+                        ui.end_row();
+                        ui.label(t!("解碼"));
+                        egui::ComboBox::from_id_salt("i_dec").width(150.0).selected_text(dec_label(self.cfg.disp_dec)).show_ui(ui, |ui| {
+                            for v in [0u8, 1, 2] { if ui.selectable_value(&mut self.cfg.disp_dec, v, dec_label(v)).changed() { display::DEC_MODE.store(v, std::sync::atomic::Ordering::SeqCst); hud_changed = true; } }
                         });
                         ui.end_row();
                     });
@@ -913,14 +928,16 @@ impl App {
             (t!("流暢優先"), t!("解析度 900p，網路差也順；適合打字、一般操作")),
             (t!("畫質優先"), t!("原生解析度、高碼率；適合同一個區網、看設計稿或影片")),
             (t!("靜態畫面"), t!("放歌、看文件、儀表板：字清楚、低幀率，畫面不動時幾乎不佔頻寬")),
+            (t!("遊戲"), t!("開遊戲模式：最低延遲、只畫最新一張，滑鼠鎖在那台畫面；1080p、碼率 20～30 Mbps")),
         ];
         ui.horizontal_wrapped(|ui| {
-            for (i, (n, _)) in presets.iter().enumerate() {
-                let b = egui::Button::selectable(self.cfg.disp_preset == i as u8, egui::RichText::new(*n).size(14.0)).min_size(Vec2::new(92.0, 30.0));
-                if ui.add(b).clicked() { self.cfg.disp_preset = i as u8; }
+            for i in PRESET_ORDER {
+                let n = presets[i as usize].0;
+                let b = egui::Button::selectable(self.cfg.disp_preset == i, egui::RichText::new(n).size(14.0)).min_size(Vec2::new(92.0, 30.0));
+                if ui.add(b).clicked() { self.cfg.disp_preset = i; }
             }
         });
-        hint(ui, presets[self.cfg.disp_preset.min(3) as usize].1);
+        hint(ui, presets[self.cfg.disp_preset.min(4) as usize].1);
         ui.add_space(6.0);
         egui::Grid::new("dispopt").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
             ui.label(t!("解析度"));
@@ -944,6 +961,16 @@ impl App {
             ui.label(t!("聲音"));
             egui::ComboBox::from_id_salt("daudio").selected_text(audio_label(self.cfg.disp_audio)).show_ui(ui, |ui| {
                 for v in [0u8, 1, 2] { ui.selectable_value(&mut self.cfg.disp_audio, v, audio_label(v)); }
+            });
+            ui.end_row();
+            ui.label(t!("編碼"));
+            egui::ComboBox::from_id_salt("denc").selected_text(enc_label(self.cfg.disp_enc)).show_ui(ui, |ui| {
+                for v in [0u8, 1, 2] { ui.selectable_value(&mut self.cfg.disp_enc, v, enc_label(v)); }
+            });
+            ui.end_row();
+            ui.label(t!("解碼"));
+            egui::ComboBox::from_id_salt("ddec").selected_text(dec_label(self.cfg.disp_dec)).show_ui(ui, |ui| {
+                for v in [0u8, 1, 2] { if ui.selectable_value(&mut self.cfg.disp_dec, v, dec_label(v)).changed() { display::DEC_MODE.store(v, std::sync::atomic::Ordering::SeqCst); } }
             });
             ui.end_row();
             ui.label(t!("靈動島顯示"));
@@ -1242,10 +1269,20 @@ fn hud_text(mask: u32, fps: f32) -> String {
     v.join(" · ")
 }
 
+/// 編碼方式（送出端）
+fn enc_label(v: u8) -> String {
+    match v { 1 => t!("Media Foundation").to_string(), 2 => t!("軟體（CPU）").to_string(), _ => t!("自動（顯示卡直接編碼）").to_string() }
+}
+/// 解碼方式（這台）
+fn dec_label(v: u8) -> String {
+    match v { 1 => t!("硬體＋顯示卡轉色（實驗）").to_string(), 2 => t!("軟體（CPU）").to_string(), _ => t!("硬體").to_string() }
+}
 /// 取得畫面時的聲音選項
 fn audio_label(v: u8) -> String {
     match v { 1 => t!("兩邊都響").to_string(), 2 => t!("不傳聲音").to_string(), _ => t!("只在這台播（對方靜音）").to_string() }
 }
+/// 用途按鈕的排列順序（數字是存檔用的編號：4＝遊戲，後來加的）
+const PRESET_ORDER: [u8; 5] = [0, 4, 1, 2, 3];
 const MBPS: [u32; 8] = [0, 5, 10, 20, 30, 50, 80, 120];
 
 fn main() {

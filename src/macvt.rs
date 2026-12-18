@@ -159,7 +159,7 @@ fn nals(data: &[u8]) -> Vec<&[u8]> {
 
 impl VtDecoder {
     /// 輸出 YUV（NV12），由顯示卡轉色（串流用，最快）
-    pub fn new() -> VtDecoder { Self::with(std::env::var("KVMESH_VTRGB").is_err()) }
+    pub fn new() -> VtDecoder { Self::with(true) }
     /// 輸出 RGBA（測試比對畫面用）
     pub fn new_rgb() -> VtDecoder { Self::with(false) }
     fn with(nv12: bool) -> VtDecoder {

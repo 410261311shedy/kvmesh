@@ -59,6 +59,8 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
     // 對方螢幕大小（取得畫面時才有）：鏡像主螢幕時把解析度切成對方的比例
     // 主控端自己畫游標（取得畫面）：這邊不要再畫，免得出現兩個游標
     let no_cursor = args.iter().any(|x| x == "--nocursor");
+    // 編碼方式：0＝自動（顯示卡直接編碼）、1＝Media Foundation、2＝軟體
+    let enc_mode = arg(args, "--enc", 0.0) as u8;
     let fit_to = args.iter().position(|x| x == "--fit").and_then(|i| Some((args.get(i + 1)?.parse::<f64>().ok()?, args.get(i + 2)?.parse::<f64>().ok()?)));
     let sock = match UdpSocket::bind(("0.0.0.0", 0)).and_then(|s| s.connect((ip, PORT)).map(|_| s)) {
         Ok(s) => s,
@@ -156,7 +158,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
         // GPU 路線出過錯：這次串流之後都走 CPU，不要一直重試
         let mut no_cursor_gpu_failed = false;
         // AMF 直接編碼失敗過：這次串流改用 Media Foundation
-        let mut amf_failed = false;
+        let mut amf_failed = enc_mode == 1;
         // 實際張數比設定少時，給編碼器的碼率要放大幾倍（見每秒統計）
         let mut per_frame = 1.0f64;
         while !st.load(Ordering::SeqCst) {
@@ -210,7 +212,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                 enc_rate = cur_rate;
                 gpu = None;
                 // 先試 GPU 路線：要求 (1) 不用把游標畫進畫面（Mac 自己畫）(2) 擷取那顆顯示卡上就有硬體編碼器 (3) 它能直接吃顯示卡紋理
-                let gpu_try = if no_cursor && !no_cursor_gpu_failed {
+                let gpu_try = if enc_mode == 2 { Err("選了軟體編碼".into()) } else if no_cursor && !no_cursor_gpu_failed {
                     crate::mfenc::GpuConv::new(&d._dev, &d.ctx, w as u32, h as u32, ew as u32, eh as u32)
                         .and_then(|c| {
                             // AMD：先直接呼叫 AMF（編碼器裡能同時排好幾張、碼率即時生效）；不行再用 Media Foundation
@@ -240,6 +242,7 @@ pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option
                         gpu = Some(c);
                         Ok(e)
                     }
+                    Err(_) if enc_mode == 2 => Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "選了軟體編碼")),
                     Err(why) => {
                         sh.log(format!("投屏：改走 CPU 轉色（{why}）；擷取用的顯示卡：{}", d.gpu_name));
                         crate::mfenc::MfEncoder::new(ew, eh, fps as u32, cur_rate as u32).map(Enc::Hw)
