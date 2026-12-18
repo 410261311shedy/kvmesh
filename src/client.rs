@@ -164,12 +164,22 @@ fn handle(shared: &Shared, mut s: TcpStream, inj: &Inj, ip: IpAddr) -> std::io::
             let mut sent = (i32::MIN, i32::MIN);
             let mut prev = plat::cursor();
             let mut since: Option<std::time::Instant> = None;
+            let mut hid = false;
             while GEN.load(Ordering::SeqCst) == my_gen {
                 std::thread::sleep(std::time::Duration::from_millis(30));
                 let c = plat::cursor();
                 let moved = c != prev;
                 prev = c;
-                if sh.lock().active.as_deref() != Some("本機") { sent = (i32::MIN, i32::MIN); since = None; continue; }
+                if sh.lock().active.as_deref() != Some("本機") { sent = (i32::MIN, i32::MIN); since = None; hid = false; continue; }
+                // 遊戲把游標藏起來（FPS）：請主控改送相對移動。遊戲會一直把游標拉回中央，
+                // 這時不能回報游標位置，否則主控會改送絕對位置，FPS 遊戲不吃絕對位置，視角就不動
+                let h = crate::overlay_win::cursor_hidden();
+                if h != hid {
+                    hid = h;
+                    if send_msg(&mut wr.lock().unwrap(), &Msg::CursorHidden { hidden: h }).is_err() { break; }
+                    if !h { let _ = send_msg(&mut wr.lock().unwrap(), &Msg::Cursor { x: c.0, y: c.1 }); }
+                }
+                if hid { continue; }
                 // 剛被切進來的半秒內不回報：游標還停在舊位置，回報會把主控拉回去
                 let t = *since.get_or_insert_with(std::time::Instant::now);
                 if t.elapsed() < std::time::Duration::from_millis(500) { continue; }

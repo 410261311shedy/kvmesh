@@ -398,7 +398,9 @@ fn connect(eng: E, name: String, ip: IpAddr) {
             }
             Ok(Msg::CursorHidden { hidden }) => {
                 let mut e = eng.lock().unwrap();
-                if e.viewing.as_deref() == Some(name2.as_str()) && e.remote_hidden != hidden {
+                // 取得畫面中，或游標正在這台（從邊緣滑過去的）都算
+                let here = e.viewing.as_deref() == Some(name2.as_str()) || e.active.as_deref() == Some(name2.as_str());
+                if here && e.remote_hidden != hidden {
                     e.remote_hidden = hidden;
                     e.shared.log(if hidden { t!("{} 的游標被遊戲鎖住：改送相對移動", name2) } else { t!("{} 的游標恢復：改回絕對位置", name2) });
                     e.shared.repaint();
@@ -632,6 +634,7 @@ impl Engine {
         // 選單展開狀態也要清掉：不然下次取得畫面時靈動島還是展開的、游標又被鎖住，點不到也收不回
         crate::display::PANEL.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::display::AWAY.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.remote_hidden = false;
         let old = self.active.take();
         let c = self.casting.clone();
         self.cast_follow(c, None);
@@ -648,6 +651,8 @@ impl Engine {
 
     /// 從目前畫面往 d 方向離開，frac 為沿邊的相對位置
     fn switch(&mut self, to: String, d: (i32, i32), frac: f64) {
+        // 換到另一台：游標有沒有被遊戲藏起來要由那台重新回報
+        self.remote_hidden = false;
         let Some((w, h)) = self.size_of(&to) else { return };
         let (x, y) = match d {
             (1, _) => (1.0, frac * h as f64),
@@ -832,7 +837,7 @@ impl Engine {
                 if let Some(r) = self.move_stat.hit(0.0) { self.shared.log(format!("滑鼠送出：{r}")); }
                 let locked = self.viewing.as_ref() == Some(&cur);
                 // 遊戲模式，或取得畫面中對方的游標被遊戲藏起來（FPS）：送原始相對移動
-                if game || (locked && self.remote_hidden) {
+                if game || self.remote_hidden {
                     plat::set_game_accel(true);
                     self.fast(&cur, Msg::Rel { dx, dy });
                     return true;
