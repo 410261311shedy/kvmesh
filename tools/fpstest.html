@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>KVMesh 串流測試</title>
+<style>
+html,body{margin:0;height:100%;background:#0d0f14;overflow:hidden;font-family:"Segoe UI","Microsoft JhengHei",sans-serif;color:#e8e8e8;cursor:none}
+canvas{display:block}
+</style></head><body><canvas id="c"></canvas><script>
+// KVMesh 串流測試小遊戲：
+// 1. 左上：本機實際畫出的 fps、畫格編號。在接收端看畫格編號跳號，就是串流掉了畫格。
+// 2. 上方畫格條：60 格，每畫一格就亮下一格。接收端看到亮點一次跳好幾格＝畫格被跳過。
+// 3. 中間：移動的靶，用滑鼠點。記錄命中數、反應時間；靶越來越快，順不順一玩就知道。
+// 4. 下方：等速捲動的條紋，用來看卡頓（卡一下會很明顯）。
+// 按 F 全螢幕，按 R 重新開始。
+const c = document.getElementById('c'), g = c.getContext('2d');
+function fit(){ c.width = innerWidth * devicePixelRatio; c.height = innerHeight * devicePixelRatio; g.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0); }
+addEventListener('resize', fit); fit();
+let frame = 0, last = performance.now(), fpsWin = [], mouse = {x: innerWidth/2, y: innerHeight/2};
+let hits = 0, misses = 0, rts = [], target = null, flash = 0, startT = performance.now();
+function newTarget(){
+  const level = Math.min(hits, 40), speed = 120 + level * 18, a = Math.random() * Math.PI * 2;
+  target = { x: 100 + Math.random() * (innerWidth - 200), y: 160 + Math.random() * (innerHeight - 360),
+             vx: Math.cos(a) * speed, vy: Math.sin(a) * speed, r: Math.max(18, 42 - level * 0.6), born: performance.now() };
+}
+newTarget();
+addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+addEventListener('mousedown', e => {
+  const d = Math.hypot(e.clientX - target.x, e.clientY - target.y);
+  if (d <= target.r) { hits++; rts.push(performance.now() - target.born); if (rts.length > 20) rts.shift(); flash = 1; newTarget(); }
+  else misses++;
+});
+addEventListener('keydown', e => {
+  if (e.key === 'f' || e.key === 'F') document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+  if (e.key === 'r' || e.key === 'R') { hits = 0; misses = 0; rts = []; startT = performance.now(); newTarget(); }
+});
+function loop(now){
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; frame++;
+  fpsWin.push(now); while (fpsWin.length && fpsWin[0] < now - 1000) fpsWin.shift();
+  const W = innerWidth, H = innerHeight;
+  g.fillStyle = flash > 0 ? `rgb(${13+flash*30},${15+flash*50},${20+flash*30})` : '#0d0f14'; g.fillRect(0,0,W,H); flash = Math.max(0, flash - dt*4);
+  // 捲動條紋
+  const sy = H - 90, off = (now * 0.6) % 80;
+  for (let x = -80 + off; x < W; x += 80) { g.fillStyle = '#2a3140'; g.fillRect(x, sy, 40, 70); }
+  g.fillStyle = '#e8e8e8'; g.fillRect((now * 0.6) % W, sy, 6, 70);
+  // 畫格條
+  const cw = Math.min(18, (W - 40) / 60);
+  for (let i = 0; i < 60; i++) { g.fillStyle = i === frame % 60 ? '#4ade80' : '#1e2430'; g.fillRect(20 + i * cw, 104, cw - 2, 18); }
+  // 靶
+  target.x += target.vx * dt; target.y += target.vy * dt;
+  if (target.x < target.r || target.x > W - target.r) target.vx *= -1;
+  if (target.y < 140 + target.r || target.y > H - 110 - target.r) target.vy *= -1;
+  target.x = Math.max(target.r, Math.min(W - target.r, target.x)); target.y = Math.max(140 + target.r, Math.min(H - 110 - target.r, target.y));
+  for (const [rr, col] of [[1, '#ef4444'], [0.66, '#f5f5f5'], [0.33, '#ef4444']]) { g.beginPath(); g.arc(target.x, target.y, target.r * rr, 0, Math.PI*2); g.fillStyle = col; g.fill(); }
+  // 準星
+  g.strokeStyle = '#4ade80'; g.lineWidth = 2; g.beginPath();
+  g.moveTo(mouse.x - 14, mouse.y); g.lineTo(mouse.x - 4, mouse.y); g.moveTo(mouse.x + 4, mouse.y); g.lineTo(mouse.x + 14, mouse.y);
+  g.moveTo(mouse.x, mouse.y - 14); g.lineTo(mouse.x, mouse.y - 4); g.moveTo(mouse.x, mouse.y + 4); g.lineTo(mouse.x, mouse.y + 14); g.stroke();
+  // 文字
+  const avg = rts.length ? rts.reduce((a,b)=>a+b,0) / rts.length : 0, acc = hits + misses ? hits * 100 / (hits + misses) : 0;
+  g.fillStyle = '#e8e8e8'; g.font = 'bold 44px Consolas, monospace'; g.fillText(`${fpsWin.length} fps`, 20, 54);
+  g.font = '22px Consolas, monospace'; g.fillStyle = '#9aa4b2';
+  g.fillText(`畫格 ${frame}   時間 ${((now - startT)/1000).toFixed(2)} s`, 20, 90);
+  g.textAlign = 'right'; g.fillStyle = '#e8e8e8'; g.font = 'bold 28px Consolas, monospace';
+  g.fillText(`命中 ${hits}  失誤 ${misses}  準確 ${acc.toFixed(0)}%`, W - 20, 50);
+  g.font = '22px Consolas, monospace'; g.fillStyle = '#9aa4b2';
+  g.fillText(`平均反應 ${avg.toFixed(0)} ms（最近 20 次）   F 全螢幕  R 重來`, W - 20, 86); g.textAlign = 'left';
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script></body></html>

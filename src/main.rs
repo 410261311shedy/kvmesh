@@ -317,7 +317,7 @@ impl App {
                             ui.label(t!("幀率"));
                             let fl = |f: u32| if f == 0 { t!("依用途自動").to_string() } else { format!("{f} fps") };
                             egui::ComboBox::from_id_salt("m_fps").selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
-                                for f in [0u32, 60, 30, 15] { changed |= ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)).changed(); }
+                                for f in [0u32, 120, 60, 30, 15] { changed |= ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)).changed(); }
                             });
                         });
                         hint(ui, t!("改了立刻套用，畫面會重新連一下"));
@@ -717,7 +717,7 @@ impl App {
             ui.label(t!("幀率上限"));
             let fl = |f: u32| if f == 0 { t!("依用途自動").to_string() } else { format!("{f} fps") };
             egui::ComboBox::from_id_salt("dfps").selected_text(fl(self.cfg.disp_fps)).show_ui(ui, |ui| {
-                for f in [0u32, 60, 30, 15, 5] { ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)); }
+                for f in [0u32, 120, 60, 30, 15, 5] { ui.selectable_value(&mut self.cfg.disp_fps, f, fl(f)); }
             });
             ui.end_row();
         });

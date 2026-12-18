@@ -46,7 +46,8 @@ fn header(ty: u8, flags: u8, frame: u32, idx: u16, cnt: u16, ts: u64) -> [u8; 20
 struct Stat { frames: u32, bytes: usize, e2e_sum: f64, e2e_n: u32, rtt: f64, loss: u32, cap: f64, conv: f64, enc: f64, send: f64, miss: u32, loops: u32 }
 
 pub fn start(shared: &Shared, peer: &str, ip: IpAddr, args: &[String]) -> Option<Sender> {
-    let fps = arg(args, "--fps", 60.0).clamp(5.0, 60.0);
+    // 上限 120：實際送出的張數不會超過這台螢幕的更新率
+    let fps = arg(args, "--fps", 120.0).clamp(5.0, 120.0);
     // 沒有自動調碼率，直接用該用途的最高碼率（區網內畫質優先）
     let rate = arg(args, "--mbps", 20.0).max(2.0) * 1e6;
     let mut max_px = arg(args, "--maxpx", 1600.0 * 900.0);

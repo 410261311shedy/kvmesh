@@ -18,6 +18,8 @@ pub struct MfEncoder {
     pub name: String,
     need_input: u32,
     out: Vec<(Vec<u8>, bool)>,
+    /// 已經取出的輸出張數；n - outs ＝ 還在編碼器裡的張數
+    outs: i64,
     fps: u32,
     n: i64,
 }
@@ -168,7 +170,7 @@ impl MfEncoder {
             let ev: IMFMediaEventGenerator = mft.cast()?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(MfEncoder { mft, ev, api, name, need_input: 0, out: Vec::new(), fps: fps.max(1), n: 0 })
+            Ok(MfEncoder { mft, ev, api, name, need_input: 0, out: Vec::new(), outs: 0, fps: fps.max(1), n: 0 })
         }
     }
 
@@ -230,6 +232,7 @@ impl MfEncoder {
         b.Lock(&mut p, None, Some(&mut len))?;
         let data = std::slice::from_raw_parts(p, len as usize).to_vec();
         b.Unlock()?;
+        self.outs += 1;
         self.out.push((data, key));
         Ok(())
     }
@@ -278,11 +281,19 @@ impl MfEncoder {
             self.n += 1;
             self.mft.ProcessInput(0, &s, 0)?;
             self.need_input -= 1;
-            // 等這張的輸出（硬體低延遲模式通常 1～5ms）
+            // 管線：同時最多 2 張在編碼器裡。編碼一張要 20 ms 時（內顯同時在跑遊戲），
+            // 不等它編完就先去擷取下一張，每秒張數才不會被編碼時間卡住。
+            // 已經有 2 張在裡面才等，等到剩 1 張為止
             let t0 = std::time::Instant::now();
-            while self.out.is_empty() && t0.elapsed() < std::time::Duration::from_millis(40) {
-                if !self.pump(false)? { std::thread::sleep(std::time::Duration::from_micros(300)); }
+            while self.n - self.outs >= 2 && t0.elapsed() < std::time::Duration::from_millis(40) {
+                if !self.pump(false)? { std::thread::sleep(std::time::Duration::from_micros(200)); }
             }
+            // 編碼器很快的話（NVIDIA 3 ms）這張多半馬上就好：稍等一下下，不要白白晚一格送
+            let t1 = std::time::Instant::now();
+            while self.out.is_empty() && t1.elapsed() < std::time::Duration::from_millis(4) {
+                if !self.pump(false)? { std::thread::sleep(std::time::Duration::from_micros(200)); }
+            }
+            while self.pump(false)? {}
             if self.out.is_empty() { return Ok(None); }
             // 一次可能有多張：合併送出，關鍵畫格旗標取任一
             let mut data = Vec::new();
