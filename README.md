@@ -2,6 +2,10 @@
 
 [English](#english) · [繁體中文](#繁體中文)
 
+> **About this fork.** Fork of [pttangent/kvmesh](https://github.com/pttangent/kvmesh) with one change: edge switching on a multi-monitor controller now uses the whole desktop instead of the primary display only, so moving between your own monitors no longer jumps to the other machine (`src/server.rs`, `local_desk()`). Tested by hand on a two-monitor Windows controller (2 × 1920×1080) with a Windows laptop, both directions. Not tested on macOS, with vertically stacked monitors, or with monitors of different sizes or DPI. Everything else, including the "Not working yet" list below, is unchanged from upstream.
+>
+> **關於這個分支。** 這是 [pttangent/kvmesh](https://github.com/pttangent/kvmesh) 的分支，只改了一件事：主控端有多個螢幕時，邊緣切換改用整個桌面的範圍，不再只看主螢幕，所以在自己的螢幕之間移動不會跳到另一台電腦（`src/server.rs` 的 `local_desk()`）。只在「兩個 1920×1080 螢幕的 Windows 主控 ＋ 一台 Windows 筆電」手動測過，雙向都正常。macOS、上下排列的螢幕、不同大小或 DPI 的螢幕都沒測過。其餘功能與下方「還不能用的」清單都和上游相同。
+
 ## English
 
 KVMesh shares one keyboard and mouse across macOS and Windows, and streams a Windows PC to a Mac. Each machine runs one binary; there is no installer. Written in Rust, MIT licensed.
