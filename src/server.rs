@@ -47,6 +47,22 @@ fn desktop(w: i32, h: i32, mons: &[[i32; 4]]) -> (i32, i32, i32, i32, Vec<[i32; 
     (r - l, b - t, l, t, mons.iter().map(|m| [m[0] - l, m[1] - t, m[2], m[3]]).collect())
 }
 
+type Desk = (i32, i32, i32, i32, Vec<[i32; 4]>);
+
+/// 本機所有螢幕合起來的桌面外框（寬, 高, 左, 上, 各螢幕相對外框）。
+/// 邊緣判斷每個滑鼠事件都會用，所以每 2 秒才重新向系統查一次（拔插螢幕後最多 2 秒生效）。
+fn local_desk() -> Desk {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Desk)>>> = std::sync::OnceLock::new();
+    let mut c = CACHE.get_or_init(|| Mutex::new(None)).lock().unwrap();
+    if let Some((t, d)) = c.as_ref() {
+        if t.elapsed() < Duration::from_secs(2) { return d.clone(); }
+    }
+    let (w, h) = plat::screen_size();
+    let d = desktop(w, h, &plat::monitors());
+    *c = Some((Instant::now(), d.clone()));
+    d
+}
+
 struct Engine {
     shared: Shared,
     me: String,
@@ -469,7 +485,8 @@ impl Engine {
     }
 
     fn size_of(&self, n: &str) -> Option<(i32, i32)> {
-        if n == self.me { Some(self.size) } else { self.clients.get(n).map(|c| (c.w, c.h)) }
+        // 本機用整個桌面外框（多螢幕），不是只有主螢幕
+        if n == self.me { let (w, h, ..) = local_desk(); Some((w, h)) } else { self.clients.get(n).map(|c| (c.w, c.h)) }
     }
 
     fn neighbor(&self, from: &str, d: (i32, i32)) -> Option<String> {
@@ -704,7 +721,10 @@ impl Engine {
         }
         self.last_switch = Instant::now();
         if to == self.me {
-            self.go_local(x as i32, y as i32);
+            // 回到本機：進入點是外框座標，放進最近的螢幕，再加回外框左上角的桌面座標
+            let (_, _, ox, oy, rel) = local_desk();
+            let (x, y) = snap(&rel, x, y);
+            self.go_local(x as i32 + ox, y as i32 + oy);
         } else {
             self.active = Some(to.clone());
             // 外框角落可能沒有螢幕：放進最近的螢幕
@@ -827,7 +847,9 @@ impl Engine {
             // 本機模式：偵測碰到螢幕邊緣（遊戲模式時鎖定不切換）
             if let Ev::Move { x, y, dx, dy } = ev {
                 if game || self.last_switch.elapsed() < Duration::from_millis(250) { return false; }
-                let (w, h) = self.size;
+                // 邊界用「所有螢幕合起來的桌面外框」，螢幕之間的交界不算邊緣
+                let (w, h, ox, oy, _) = local_desk();
+                let (x, y) = (x - ox, y - oy);
                 let d = if x <= 0 && dx <= 0 { (-1, 0) } else if x >= w - 1 && dx >= 0 { (1, 0) }
                     else if y <= 0 && dy <= 0 { (0, -1) } else if y >= h - 1 && dy >= 0 { (0, 1) } else { return false };
                 if let Some(n) = self.neighbor(&self.me.clone(), d) {
